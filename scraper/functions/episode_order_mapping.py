@@ -428,6 +428,14 @@ class ReleaseNumberingStore:
             entry['seen'] += 1
             for name in missing_from:
                 entry['missing'][name] = entry['missing'].get(name, 0) + 1
+            if season:
+                # Groups can switch numbering mid-show (TABULARiA: DVD numbers up
+                # to season 5, the US Blu-ray's from season 6), so each season
+                # keeps its own count too.
+                per = entry.setdefault('seasons', {}).setdefault(str(season), {'seen': 0, 'missing': {}})
+                per['seen'] += 1
+                for name in missing_from:
+                    per['missing'][name] = per['missing'].get(name, 0) + 1
             if season and max_episode:
                 maxes = entry.setdefault('max_episode', {})
                 key = str(season)
@@ -482,15 +490,26 @@ class ReleaseNumberingStore:
 release_numbering_store = ReleaseNumberingStore()
 
 
-def group_numberings(cat: Catalogue, entry: Optional[Dict[str, Any]]) -> Optional[Set[str]]:
+def _ruled_out(counts: Optional[Dict[str, Any]]) -> Set[str]:
+    """Numberings lacking more than a fifth of these releases (one stray
+    misparse among many doesn't count)."""
+    if not counts or not counts.get('seen'):
+        return set()
+    seen = counts['seen']
+    return {name for name, n in (counts.get('missing') or {}).items() if n * 5 > seen}
+
+
+def group_numberings(cat: Catalogue, entry: Optional[Dict[str, Any]],
+                     season: Optional[int] = None) -> Optional[Set[str]]:
     """Numberings a group's releases fit, or None while nothing rules any out.
-    A numbering lacking a fifth or more of the group's releases is ruled out
-    (one stray misparse among many doesn't count)."""
-    if not entry or not entry.get('seen'):
+    Counted over all its releases and, given a season, over that season's:
+    TABULARiA's season 6 has an E23, so it isn't the DVD's (18 episodes)
+    there, though most of its releases fit the DVD."""
+    if not entry:
         return None
-    seen = entry['seen']
-    missing = entry.get('missing') or {}
-    ruled_out = {name for name, n in missing.items() if n * 5 > seen}
+    ruled_out = _ruled_out(entry)
+    if season is not None:
+        ruled_out |= _ruled_out((entry.get('seasons') or {}).get(str(season)))
     if not ruled_out:
         return None
     return {name for name in cat.names if name not in ruled_out}
@@ -617,7 +636,7 @@ def resolve_release(cat: Catalogue, imdb_id: Optional[str], result: Dict[str, An
     title = result.get('original_title') or result.get('title') or ''
     family = release_family(title, info)
     entry = store.groups(imdb_id).get(family) if (imdb_id and family) else None
-    allowed = group_numberings(cat, entry)
+    allowed = group_numberings(cat, entry, seasons[0] if len(seasons) == 1 else None)
     who = f"'{family}'" if family else 'its group'
 
     def covers(name: str) -> Optional[bool]:
@@ -691,7 +710,7 @@ def probe_episodes(cat: Catalogue, imdb_id: Optional[str], releases: Iterable[Di
         if seasons != [season]:
             continue
         family = release_family(r.get('original_title') or r.get('title') or '', info)
-        allowed = group_numberings(cat, groups.get(family)) if family else None
+        allowed = group_numberings(cat, groups.get(family), season) if family else None
         for n in cat.names:
             if n in cat.fan_orders or (allowed is not None and n not in allowed):
                 continue
@@ -742,7 +761,8 @@ def release_numbering_for_files(cat: Catalogue, imdb_id: Optional[str], parsed_f
         maxes[str(s)] = max(maxes.get(str(s), 0), e)
     entry['max_episode'] = maxes
     entry['seen'] = max(entry.get('seen', 0), len(positions))
-    allowed = group_numberings(cat, entry)
+    pack_seasons = {s for s, _ in positions}
+    allowed = group_numberings(cat, entry, next(iter(pack_seasons)) if len(pack_seasons) == 1 else None)
     names = candidate_numberings(cat, allowed, lambda n: all(cat.exists(n, s, e) for s, e in positions))
     if len(names) > 1 and not set(names) & set(COMMON):
         def placement(n):

@@ -1555,7 +1555,7 @@ def scrape(imdb_id: str, tmdb_id: str, title: str, year: int, content_type: str,
         release_numbering_store, release_positions, resolve_release)
     preferred: List[str] = []
     for entry in release_numbering_store.groups(imdb_id).values():
-        allowed = group_numberings(cat, entry)
+        allowed = group_numberings(cat, entry, season)
         if allowed and not allowed & set(COMMON):
             preferred.extend(sorted(n for n in allowed if n not in preferred and n not in cat.fan_orders))
     searches = cat.search_positions(season, episode, preferred)
