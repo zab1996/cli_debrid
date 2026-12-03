@@ -1551,7 +1551,7 @@ def scrape(imdb_id: str, tmdb_id: str, title: str, year: int, content_type: str,
         return _scrape_once(**args)
 
     from scraper.functions.episode_order_mapping import (
-        COMMON, OWN, TITLE, group_numberings, learn_from_releases, needs_probe, numbering_pass,
+        COMMON, OWN, TITLE, group_numberings, learn_from_releases, numbering_pass, probe_episodes,
         release_numbering_store, release_positions, resolve_release)
     preferred: List[str] = []
     for entry in release_numbering_store.groups(imdb_id).values():
@@ -1605,27 +1605,32 @@ def scrape(imdb_id: str, tmdb_id: str, title: str, year: int, content_type: str,
         return kept, rejected
 
     kept, rejected = read_all(log=False)
-    # Releases turned away while nothing is known about their group's numbering:
-    # search their season numbers once (a week) to learn how each group numbers it
-    unknown = [r for r in rejected if needs_probe(cat, imdb_id, r)]
-    if unknown:
-        probe_seasons: List[int] = []
-        for r in unknown:
-            for s_num in release_positions(r.get('parsed_info'))[0]:
-                if s_num not in probe_seasons:
-                    probe_seasons.append(s_num)
-        due = [s_num for s_num in probe_seasons if release_numbering_store.probe_due(imdb_id, s_num)][:3]
-        for s_num in due:
+    # Learn how the groups number the seasons these releases name: where the
+    # show's numberings end a season at different episodes (Kai's season 6:
+    # DVD E18, US Blu-ray E23), search the episode only the longer ones have.
+    # A group that has it can't be using one without it. Each end episode once a week.
+    probe_seasons: List[int] = []
+    for r in kept + rejected:
+        for s_num in release_positions(r.get('parsed_info'))[0]:
+            if s_num not in probe_seasons:
+                probe_seasons.append(s_num)
+    due = []
+    for s_num in probe_seasons:
+        eps = [e for e in probe_episodes(cat, imdb_id, kept + rejected, s_num)
+               if release_numbering_store.probe_due(imdb_id, s_num, e)]
+        if eps:
+            due.append((s_num, eps))
+    for s_num, eps in due[:MAX_PROBE_SEASONS]:
+        for e_num in eps:
             try:
-                learned = _probe_release_numbering(cat, imdb_id, tmdb_id, title, year, genres, s_num)
-                logging.info(f"Episode order: searched {title} season {s_num} to learn release numberings "
-                             f"({learned} releases)")
+                learned = _probe_release_numbering(cat, imdb_id, tmdb_id, title, year, genres, s_num, e_num)
+                logging.info(f"Episode order: searched {title} S{s_num:02d}E{e_num:02d} to learn release "
+                             f"numberings ({learned} releases)")
             except Exception as e:
-                logging.warning(f"Episode order: season {s_num} search for {title} failed: {e}")
-            release_numbering_store.mark_probed(imdb_id, s_num)
+                logging.warning(f"Episode order: S{s_num:02d}E{e_num:02d} search for {title} failed: {e}")
+            release_numbering_store.mark_probed(imdb_id, s_num, e_num)
+    if due:
         release_numbering_store.save(force=True)
-        if due:
-            kept, rejected = read_all(log=False)
     kept, rejected = read_all(log=True)
     for r in rejected:
         logging.info(f"Rejected '{r.get('original_title')}': {r['filter_reason']}")
@@ -1634,17 +1639,21 @@ def scrape(imdb_id: str, tmdb_id: str, title: str, year: int, content_type: str,
     return kept, search_filtered_out + rejected
 
 
+MAX_PROBE_SEASONS = 3
+
+
 def _probe_release_numbering(cat, imdb_id: str, tmdb_id: str, title: str, year: int,
-                             genres: Optional[List[str]], season_number: int) -> int:
-    """Search a season number of a show set to another episode order, only to
-    learn how each release group numbers the show (episode_order_mapping)."""
+                             genres: Optional[List[str]], season_number: int,
+                             episode_number: Optional[int] = None) -> int:
+    """Search an episode (or a season) of a show set to another episode order,
+    only to learn how each release group numbers it (episode_order_mapping)."""
     from scraper.functions.common import detect_season_episode_info
     from scraper.functions.episode_order_mapping import learn_from_releases
     from scraper.functions.file_processing import batch_parse_torrent_info
     is_anime = bool(genres and any('anime' in str(g).lower() for g in genres))
     raw = ScraperManager(load_config()).scrape_all(
         imdb_id=imdb_id, title=title, year=year, content_type='episode', season=season_number,
-        episode=None, multi=True, genres=genres, episode_formats=None, tmdb_id=tmdb_id,
+        episode=episode_number, multi=episode_number is None, genres=genres, episode_formats=None, tmdb_id=tmdb_id,
         is_translated_search=False, is_anime=is_anime)
     titles = [r.get('title') or r.get('original_title') or '' for r in raw or []]
     releases = []

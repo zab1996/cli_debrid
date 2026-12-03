@@ -261,6 +261,17 @@ class RealCaseTests(StoreCase):
         cat = Catalogue(own, {AIRED: own, BD: group}, bridge={'9201': '201'})
         self.assertEqual(cat.own_of(BD, 2, 1), (2, 1))
 
+    def test_other_shows_in_a_search_teach_nothing(self):
+        # Live 12-02: "Dragon Ball Kai S02" also found Dragon Ball Super releases
+        cat = _kai()
+        cat.show_titles = ['Dragon Ball Kai', 'Dragon Ball Z Kai']
+        self.assertTrue(eom.is_show_release(cat, 'Dragon.Ball.Z.Kai.S02E17.1080p-AAF'))
+        self.assertTrue(eom.is_show_release(cat, 'Dragon.Ball.Kai.2009.S02E17.1080p'))
+        self.assertFalse(eom.is_show_release(cat, 'Dragon.Ball.Super.S01E08.1080p-RAPTA'))
+        self.assertFalse(eom.is_show_release(cat, 'Dragon.Ball.Super.Beerus.S01E03.CR.WEB-DL'))
+        learn_from_releases(cat, 'tt1409055', [_r('Dragon.Ball.Super.S02E40.1080p-RAPTA', 2, 40)], store=self.store)
+        self.assertNotIn('rapta', self.store.groups('tt1409055'))
+
     def test_absolute_name_is_not_season_one(self):
         info = {'seasons': [], 'episodes': [955], 'season_episode_info': {'seasons': [1], 'episodes': [955]}}
         self.assertEqual(eom.release_positions(info), ([], [955]))
@@ -282,9 +293,9 @@ class ScrapeTests(StoreCase):
         calls, passes_seen = [], []
         self.probes = []
 
-        def fake_probe(cat_, imdb_id, tmdb_id, title, year, genres, season_number):
-            self.probes.append(season_number)
-            releases = (probe or {}).get(season_number, [])
+        def fake_probe(cat_, imdb_id, tmdb_id, title, year, genres, season_number, episode_number=None):
+            self.probes.append((season_number, episode_number))
+            releases = (probe or {}).get((season_number, episode_number), [])
             return learn_from_releases(cat_, imdb_id, releases, store=self.store)
 
         def fake_once(**kw):
@@ -340,26 +351,77 @@ class ScrapeTests(StoreCase):
         results, _, _ = self.run_scrape(_kai(), {(2, 1): [high], (5, 1): [low]})
         self.assertEqual([r['score_breakdown']['total_score'] for r in results], [90, 10])
 
-    def test_unknown_group_turned_away_probes_its_season_once(self):
-        # TENEIGHTY's "S02E01" could be aired (Buu) or DVD (Namek). The season
-        # search shows its S02 ends at E26: DVD season 2, so it's Namek.
-        teneighty = [_r(f'Dragon.Ball.Z.Kai.S02E{e:02d}.1080p.BluRay.x264-TENEIGHTY', 2, e) for e in (1, 2)]
+    def test_probe_searches_the_episode_only_longer_seasons_have(self):
+        # TENEIGHTY's "S02E01" could be aired (Buu) or DVD (Namek). Season 2
+        # ends at E1 (Blu-ray fixture), E21 (aired) or E26 (DVD): the probe
+        # searches S02E21 and S02E26, and TENEIGHTY has an S02E26, so it
+        # isn't numbering by aired: its S02E01 is Namek.
+        teneighty = _r('Dragon.Ball.Z.Kai.S02E01.1080p.BluRay.x264-TENEIGHTY', 2, 1)
         cat = _kai()
         cat.eps[OWN].update({(2, e): {} for e in range(2, 27)})
         cat.by_season[OWN][2] = list(range(1, 27))
-        probe = {2: [_r(f'Dragon.Ball.Z.Kai.S02E{e}.1080p.BluRay.x264-TENEIGHTY', 2, e) for e in (24, 25, 26)]}
-        results, filtered_out, _ = self.run_scrape(cat, {(2, 1): teneighty[:1]}, probe=probe)
-        self.assertEqual(self.probes, [2])
+        probe = {(2, 26): [_r(f'Dragon.Ball.Z.Kai.S02E26.{q}.BluRay.x264-TENEIGHTY', 2, 26)
+                           for q in ('720p', '1080p')]}
+        results, filtered_out, _ = self.run_scrape(cat, {(2, 1): [teneighty]}, probe=probe)
+        self.assertEqual(sorted(self.probes), [(2, 21), (2, 26)])
         self.assertEqual(results, [])
         self.assertIn("another episode in own", filtered_out[-1]['filter_reason'])
-        self.run_scrape(cat, {(2, 1): teneighty[:1]}, probe=probe)
+        self.run_scrape(cat, {(2, 1): [teneighty]}, probe=probe)
         self.assertEqual(self.probes, [])  # not again within the week
 
-    def test_probe_teaches_the_japanese_numbering(self):
-        jp = _r('Dragon.Ball.Kai.S02E01.BDRip.Dual.Audio.1080p', 2, 1)
-        probe = {2: [_r(f'Dragon.Ball.Kai.S02E{e}.BDRip.Dual.Audio.1080p', 2, e) for e in (2, 20, 21)]}
-        results, _, _ = self.run_scrape(_kai(), {(2, 1): [jp]}, probe=probe)
-        self.assertEqual([r['order_numbering'] for r in results], [AIRED])
+    def test_probe_catches_a_blu_ray_group_reading_as_dvd(self):
+        # Live 12-02: TABULARiA's "S06E03" (US Blu-ray = DVD S06E02) was kept as
+        # DVD S06E03, because S06E03 exists in both. The probe for S06E23 shows
+        # TABULARiA's season 6 is the Blu-ray's.
+        dvd = {6: {'episodes': {e: _ep(600 + e) for e in range(1, 19)}}}
+        aired = {2: {'episodes': {20 + e: _ep(600 + e) for e in range(1, 19)}}}
+        bd = {6: {'episodes': {e: _ep(tmdb=9600 + e) for e in range(1, 24)}}}
+        bridge = {str(9600 + e): str(600 + e - 1) for e in range(2, 20)}  # BD E(n) = DVD E(n-1)
+        cat = Catalogue(dvd, {AIRED: aired, BD: bd}, bridge=bridge)
+        self.assertEqual(cat.own_of(BD, 6, 3), (6, 2))
+        tab = _r('Dragon.Ball.Z.Kai.S06E03.1080p.BluRay.x264-TABULARiA', 6, 3)
+        probe = {(6, 23): [_r(f'Dragon.Ball.Z.Kai.S06E23.{q}.BluRay.x264-TABULARiA', 6, 23)
+                           for q in ('720p', '1080p', '2160p')]}
+        results, filtered_out, _ = self.run_scrape(cat, {(6, 3): [tab]}, season=6, episode=3, probe=probe)
+        self.assertEqual(self.probes, [(6, 23)])
+        self.assertEqual(results, [])
+        self.assertIn('another episode', filtered_out[-1]['filter_reason'])
+        # and its "S06E03" is taken for DVD S06E02
+        self.assertEqual(resolve_release(cat, 'tt1409055', tab, 6, 2, store=self.store)[0], BD)
+
+    def test_season_probed_for_one_end_still_probes_another(self):
+        # Live 12-03: an earlier scrape probed season 6 at the ends its releases
+        # pointed to; TABULARiA's S06E03 later needed S06E23, which was skipped
+        # because the whole season counted as probed. Probes are per end now.
+        dvd = {6: {'episodes': {e: _ep(600 + e) for e in range(1, 19)}}}
+        aired = {2: {'episodes': {20 + e: _ep(600 + e) for e in range(1, 19)}}}
+        bd = {6: {'episodes': {e: _ep(tmdb=9600 + e) for e in range(1, 24)}}}
+        bridge = {str(9600 + e): str(600 + e - 1) for e in range(2, 20)}
+        cat = Catalogue(dvd, {AIRED: aired, BD: bd}, bridge=bridge)
+        self.store.mark_probed('tt1409055', 6, 18)
+        tab = _r('Dragon.Ball.Z.Kai.S06E03.1080p.BluRay.x264-TABULARiA', 6, 3)
+        probe = {(6, 23): [_r(f'Dragon.Ball.Z.Kai.S06E23.{q}.BluRay.x264-TABULARiA', 6, 23)
+                           for q in ('720p', '1080p', '2160p')]}
+        results, _, _ = self.run_scrape(cat, {(6, 3): [tab]}, season=6, episode=3, probe=probe)
+        self.assertEqual(self.probes, [(6, 23)])
+        self.assertEqual(results, [])
+        self.run_scrape(cat, {(6, 3): [tab]}, season=6, episode=3, probe=probe)
+        self.assertEqual(self.probes, [])  # that end not again within the week
+
+    def test_probe_picks_the_end_past_the_common_numbering(self):
+        # Kai's season 6 ends at E6/E10/E14 (fan-ish), E18 (DVD), E23 (Blu-ray), E33, E69
+        own = {6: {'episodes': {e: _ep(600 + e) for e in range(1, 19)}}}
+        others = {f'tvdb:x{end}': {6: {'episodes': {e: _ep(600 + e) for e in range(1, end + 1)}}}
+                  for end in (6, 10, 14, 23, 33, 69)}
+        cat = Catalogue(own, {AIRED: {1: {'episodes': {1: _ep(1)}}}, **others})
+        tab = [_r('Dragon.Ball.Z.Kai.S06E03.1080p-TABULARiA', 6, 3)]
+        self.assertEqual(eom.probe_episodes(cat, 'tt1', tab, 6, store=self.store)[:2], [23, 18])
+
+    def test_season_ends_skip_fan_orders(self):
+        cat = _kai()
+        self.assertEqual(cat.season_ends(6), [2, 23])
+        cat.fan_orders.add(BD)
+        self.assertEqual(cat.season_ends(6), [2])
 
     def test_default_order_is_one_untagged_pass(self):
         results, _, calls = self.run_scrape(None, {None: [_r('Show.S05E01.1080p', 5, 1)]})

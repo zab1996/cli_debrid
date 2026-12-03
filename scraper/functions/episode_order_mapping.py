@@ -149,6 +149,7 @@ class Catalogue:
                  bridge: Optional[Dict[str, str]] = None, own_is_tvdb: bool = True,
                  labels: Optional[Dict[str, str]] = None, fan_orders: Iterable[str] = ()):
         self.fan_orders: Set[str] = set(fan_orders)
+        self.show_titles: List[str] = []  # the show's title and aliases, for telling its releases apart
         self.bridge = {str(k): str(v) for k, v in (bridge or {}).items() if k and v}
         reverse = {v: k for k, v in self.bridge.items()}
         self.labels = dict(labels or {})
@@ -287,6 +288,18 @@ class Catalogue:
                 titles.append(title)
         return titles
 
+    def season_ends(self, season: int) -> List[int]:
+        """The distinct last episodes of `season` across the numberings
+        releases may use, shortest first: Kai's season 6 [18, 23, ...]."""
+        ends = set()
+        for name, index in self.by_season.items():
+            if name in self.fan_orders:
+                continue
+            episodes = index.get(season)
+            if episodes:
+                ends.add(episodes[-1])
+        return sorted(ends)
+
     # ── compatibility with the aired-only mapping ──────────────────────
     def aired_of(self, season: int, episode: int) -> Optional[Position]:
         return self.position_in(AIRED, season, episode)
@@ -422,14 +435,21 @@ class ReleaseNumberingStore:
             entry['updated'] = int(time.time())
             self._dirty = True
 
-    def probe_due(self, imdb_id: str, season: int) -> bool:
+    @staticmethod
+    def _probe_key(season: int, episode: Optional[int]) -> str:
+        return f"{season}:{episode}" if episode else str(season)
+
+    def probe_due(self, imdb_id: str, season: int, episode: Optional[int] = None) -> bool:
+        """Whether S/E hasn't been searched to learn numberings this week.
+        Tracked per episode: which season ends are worth searching depends on
+        the releases at hand, so another episode's scrape may need another end."""
         with self._lock:
-            at = self._load().get(imdb_id, {}).get('probed', {}).get(str(season))
+            at = self._load().get(imdb_id, {}).get('probed', {}).get(self._probe_key(season, episode))
         return not at or time.time() - at > PROBE_TTL
 
-    def mark_probed(self, imdb_id: str, season: int) -> None:
+    def mark_probed(self, imdb_id: str, season: int, episode: Optional[int] = None) -> None:
         with self._lock:
-            self._load().setdefault(imdb_id, {}).setdefault('probed', {})[str(season)] = int(time.time())
+            self._load().setdefault(imdb_id, {}).setdefault('probed', {})[self._probe_key(season, episode)] = int(time.time())
             self._dirty = True
 
     def bridge(self, imdb_id: str) -> Dict[str, str]:
@@ -510,6 +530,8 @@ def learn_from_releases(cat: Catalogue, imdb_id: str, results: Iterable[Dict[str
         seasons, episodes = release_positions(info)
         if len(seasons) != 1 or not episodes:
             continue
+        if not is_show_release(cat, title, info):
+            continue  # "Dragon Ball Super" turns up in a Dragon Ball Kai search
         family = release_family(title, info)
         if not family:
             continue
@@ -522,6 +544,31 @@ def learn_from_releases(cat: Catalogue, imdb_id: str, results: Iterable[Dict[str
     if count:
         store.save()
     return count
+
+
+def is_show_release(cat: Catalogue, title: str, parsed_info: Optional[Dict[str, Any]] = None) -> bool:
+    """Whether a release names this show (its title or an alias, extra words
+    allowed: "Dragon Ball Z Kai" for "Dragon Ball Kai"), not another one the
+    search also found ("Dragon Ball Super"). True when the show's titles are
+    unknown."""
+    if not cat.show_titles:
+        return True
+    named = (parsed_info or {}).get('title')
+    if not named:
+        m = _SE_TOKEN_RE.search(title or '')
+        named = title[:m.start()] if m else title
+    words = _title_words(named)
+    words = [w for w in words if not re.fullmatch(r'(19|20)\d\d', w)]
+    if not words:
+        return False
+    for show in cat.show_titles:
+        want = [w for w in _title_words(show) if not re.fullmatch(r'(19|20)\d\d', w)]
+        if not want:
+            continue
+        extra = [w for w in words if w not in want]
+        if all(w in words for w in want) and len(extra) <= 1:
+            return True
+    return False
 
 
 def candidate_numberings(cat: Catalogue, allowed: Optional[Set[str]], fits) -> List[str]:
@@ -625,18 +672,46 @@ def resolve_release(cat: Catalogue, imdb_id: Optional[str], result: Dict[str, An
                   ", and the title doesn't name the episode")
 
 
-def needs_probe(cat: Catalogue, imdb_id: Optional[str], result: Dict[str, Any],
-                store: Optional[ReleaseNumberingStore] = None) -> bool:
-    """True when nothing is known yet about the numbering of this release's group."""
+MAX_PROBES_PER_SEASON = 3
+
+
+def probe_episodes(cat: Catalogue, imdb_id: Optional[str], releases: Iterable[Dict[str, Any]], season: int,
+                   store: Optional[ReleaseNumberingStore] = None) -> List[int]:
+    """Episodes of `season` worth searching to learn which numbering these
+    releases' groups use: the last episodes of the season in the numberings
+    those releases could be in (their numbers fit, their group isn't known
+    not to use it), past the shortest. Kai's season 6 is E18 on DVD and E23
+    on the US Blu-ray, so a TABULARiA "S06E03" asks for S06E23."""
     store = store or release_numbering_store
-    info = result.get('parsed_info') or {}
-    seasons, _ = release_positions(info)
-    if not seasons or not imdb_id:
-        return False
-    title = result.get('original_title') or result.get('title') or ''
-    family = release_family(title, info)
-    entry = store.groups(imdb_id).get(family) if family else None
-    return group_numberings(cat, entry) is None and not (entry or {}).get('max_episode', {}).get(str(seasons[0]), 0) > 1
+    groups = store.groups(imdb_id) if imdb_id else {}
+    names: Set[str] = set()
+    for r in releases or []:
+        info = r.get('parsed_info') or {}
+        seasons, episodes = release_positions(info)
+        if seasons != [season]:
+            continue
+        family = release_family(r.get('original_title') or r.get('title') or '', info)
+        allowed = group_numberings(cat, groups.get(family)) if family else None
+        for n in cat.names:
+            if n in cat.fan_orders or (allowed is not None and n not in allowed):
+                continue
+            if all(cat.exists(n, season, e) for e in (episodes or [1])):
+                names.add(n)
+    end_of = {n: cat.by_season[n][season][-1] for n in names if cat.by_season.get(n, {}).get(season)}
+    ends = sorted(set(end_of.values()))
+    if len(ends) < 2:
+        return []
+    # First the next end past each common numbering's (that's what tells DVD
+    # from Blu-ray), then the common ends themselves, then the rest
+    common_ends = sorted({end_of[n] for n in COMMON if n in end_of})
+    picks: List[int] = []
+    for ce in common_ends:
+        above = [e for e in ends if e > ce]
+        if above:
+            picks.append(above[0])
+    picks += [e for e in common_ends if e != ends[0]]
+    picks += ends[1:]
+    return list(dict.fromkeys(picks))[:MAX_PROBES_PER_SEASON]
 
 
 def release_numbering_for_files(cat: Catalogue, imdb_id: Optional[str], parsed_files: Iterable[Dict[str, Any]],
@@ -713,8 +788,20 @@ def _xem_seasons(xem_mapping: Any, aired_seasons: Dict[Any, Any]) -> Optional[Di
     return seasons if differs else None
 
 
-def _show_ids(imdb_id: str) -> Tuple[Optional[str], Any]:
-    """(TMDB show ID, XEM mapping) from the stored show metadata."""
+def _show_titles(imdb_id: str, metadata: Dict[str, Any]) -> List[str]:
+    titles = [metadata.get('title')] if metadata.get('title') else []
+    try:
+        from cli_battery.app.direct_api import DirectAPI
+        aliases, _ = DirectAPI.get_show_aliases(imdb_id)
+        for values in (aliases or {}).values():
+            titles.extend(v for v in (values or []) if isinstance(v, str))
+    except Exception as e:
+        logging.debug(f"Aliases for {imdb_id} unavailable: {e}")
+    return list(dict.fromkeys(t for t in titles if t))
+
+
+def _show_ids(imdb_id: str) -> Tuple[Optional[str], Any, List[str]]:
+    """(TMDB show ID, XEM mapping, titles and aliases) from the stored show metadata."""
     try:
         from cli_battery.app.direct_api import DirectAPI
         metadata, _ = DirectAPI.get_show_metadata(imdb_id)
@@ -723,11 +810,11 @@ def _show_ids(imdb_id: str) -> Tuple[Optional[str], Any]:
             metadata, _ = DirectAPI.get_show_metadata(imdb_id)
     except Exception as e:
         logging.debug(f"Show metadata for {imdb_id} unavailable: {e}")
-        return None, None
+        return None, None, []
     metadata = metadata or {}
     ids = metadata.get('ids') or {}
     return (str(ids.get('tmdb')) if isinstance(ids, dict) and ids.get('tmdb') else None,
-            metadata.get('xem_mapping'))
+            metadata.get('xem_mapping'), _show_titles(imdb_id, metadata))
 
 
 def _tmdb_bridge(imdb_id: str, tmdb_show_id: Optional[str], tmdb_groups: Dict[str, Dict[Any, Any]],
@@ -777,7 +864,7 @@ def build_catalogue(imdb_id: str, order: str, store: Optional[ReleaseNumberingSt
     aired = fetch_seasons_for_order(imdb_id, 'default')
     if not own or not aired:
         return None
-    tmdb_show_id, xem_mapping = _show_ids(imdb_id)
+    tmdb_show_id, xem_mapping, show_titles = _show_ids(imdb_id)
     numberings: Dict[str, Optional[Dict[Any, Any]]] = {AIRED: aired}
     labels = {OWN: f"the show's order ({order})", AIRED: 'TVDB aired', XEM: 'XEM scene'}
     xem = _xem_seasons(xem_mapping, aired)
@@ -821,6 +908,7 @@ def build_catalogue(imdb_id: str, order: str, store: Optional[ReleaseNumberingSt
     bridge = _tmdb_bridge(imdb_id, tmdb_show_id, tmdb_groups, store)
     cat = Catalogue(own, numberings, bridge=bridge, own_is_tvdb=not order.startswith('tmdb_group:'),
                     labels=labels, fan_orders=fan_orders)
+    cat.show_titles = show_titles
     joined = {n: len(cat.to_own.get(n, {})) for n in cat.names if n != OWN}
     logging.info(f"Episode numberings for {imdb_id} (order {order}): "
                  + ', '.join(f"{cat.label(n)} {k}/{len(cat.eps.get(n, {}))}" for n, k in joined.items()))
