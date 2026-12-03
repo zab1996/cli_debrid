@@ -119,6 +119,39 @@ class AddNzbEpisodeListTests(unittest.TestCase):
                          [(2, 1, 'A'), (2, 2, 'B'), (2, 3, 'C')])
         self.assertEqual(state.call_count, 3)
 
+    def _add_one(self, season, episode):
+        from flask import Flask
+        import routes.scraper_routes.usenet_add as ua
+        import database.database_writing as dw
+        import database.not_wanted_magnets as nwm
+        client = mock.Mock(is_enabled=mock.Mock(return_value=True),
+                           add_nzb_content=mock.Mock(return_value='J1'), last_missing_segments=None)
+        added = []
+        with mock.patch('usenet.get_usenet_client', return_value=client), \
+                mock.patch('usenet.reset_usenet_client'), \
+                mock.patch('metadata.metadata.get_metadata', side_effect=_metadata), \
+                mock.patch.object(nwm, 'is_nzb_segment_not_wanted', return_value=False), \
+                mock.patch.object(dw, 'add_media_item', side_effect=lambda item: added.append(item) or len(added)), \
+                mock.patch.object(dw, 'update_media_item'), \
+                mock.patch.object(dw, 'update_media_item_state'), \
+                mock.patch.object(ua, '_record_manual_grab'), \
+                mock.patch.object(ua, '_build_nzb_title', return_value='The Traitors S02E02'), \
+                mock.patch('queues.queue_manager.QueueManager'), \
+                Flask(__name__).app_context():
+            ua._add_nzb_to_usenet(None, 'The Traitors (IN)', 2025, 'tv', season, episode, '1080p', '271489',
+                                  nzb_content=NZB)
+        return added
+
+    def test_single_episode_item_gets_its_title(self):
+        # Without it the symlink was named "S05E24 - None -" (Dragon Ball Kai, 2026-12-02).
+        added = self._add_one(2, 2)
+        self.assertEqual([(i['season_number'], i['episode_number'], i['episode_title']) for i in added],
+                         [(2, 2, 'B')])
+
+    def test_single_episode_without_metadata_title(self):
+        added = self._add_one(2, 9)
+        self.assertEqual(added[0]['episode_title'], 'Episode 9')
+
 
 if __name__ == '__main__':
     unittest.main()

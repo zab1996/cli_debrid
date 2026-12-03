@@ -90,7 +90,9 @@ def convert_anime_episode_format(season: int, episode: int, season_episode_count
 from utilities.anime_detection import original_language as _original_language
 
 
-def scrape(imdb_id: str, tmdb_id: str, title: str, year: int, content_type: str, version: str, season: int = None, episode: int = None, multi: bool = False, genres: List[str] = None, skip_cache_check: bool = False, check_pack_wantedness: bool = False, version_settings_override: Optional[Dict[str, Any]] = None) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]]]:
+def _scrape_once(imdb_id: str, tmdb_id: str, title: str, year: int, content_type: str, version: str, season: int = None, episode: int = None, multi: bool = False, genres: List[str] = None, skip_cache_check: bool = False, check_pack_wantedness: bool = False, version_settings_override: Optional[Dict[str, Any]] = None, order_numbering: Optional[str] = None) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]]]:
+    """One scrape. order_numbering 'own' searches a show set to another episode
+    order by its own S/E, 'aired' (or None) by the aired S/E; see scrape()."""
     from metadata.metadata import conflicting_tmdb_movie_id, get_media_country_code, get_tmdb_metadata
     from scraper.functions.file_processing import batch_parse_torrent_info, get_media_info_for_bitrate
     from scraper.functions.filter_results import filter_results
@@ -776,13 +778,14 @@ def scrape(imdb_id: str, tmdb_id: str, title: str, year: int, content_type: str,
                 season = original_season
                 episode = original_episode
 
-        # A show set to another episode order (DVD, absolute, a TMDB group):
-        # releases use TVDB's aired numbering, so the episode is searched and
-        # filtered by its aired S/E. Its absolute number stays the show's, and
-        # names in the order's own numbering aren't accepted as a fallback
-        # (aired "S15E01" is another episode than DVD S15E01).
+        # A show set to another episode order (DVD, absolute, a TMDB group), on
+        # scrape()'s aired pass: the episode is searched and filtered by its
+        # aired S/E. Its absolute number stays the show's, and names in the
+        # order's own numbering aren't accepted as a fallback (aired "S15E01"
+        # is another episode than DVD S15E01). The own pass searches as is.
         order_aired = None
-        if (content_type.lower() == 'episode' and not multi and not movie_episode
+        if (order_numbering != 'own'
+                and content_type.lower() == 'episode' and not multi and not movie_episode
                 and original_season is not None and original_episode is not None):
             from scraper.functions.episode_order_mapping import order_mapping
             _order_map = order_mapping(imdb_id)
@@ -1519,6 +1522,80 @@ def scrape(imdb_id: str, tmdb_id: str, title: str, year: int, content_type: str,
         logging.error(f"Unexpected error in scrape function for {title} ({year}): {str(e)}", exc_info=True)
         logging.debug(f"[scrape_main] Error, returning empty lists.")
         return [], []  # Return empty lists in case of an error
+
+def _order_confirmed(result: Dict[str, Any], titles: List[str]) -> bool:
+    """A release from an ambiguous pass that still says which episode it is."""
+    from scraper.functions.episode_order_mapping import title_confirms
+    if result.get('movie_episode'):
+        return True
+    se_info = (result.get('parsed_info') or {}).get('season_episode_info') or {}
+    if not se_info.get('seasons'):
+        return True  # named by absolute number, which is the show's own
+    return title_confirms(result.get('original_title') or result.get('title') or '', titles)
+
+
+def scrape(imdb_id: str, tmdb_id: str, title: str, year: int, content_type: str, version: str, season: int = None, episode: int = None, multi: bool = False, genres: List[str] = None, skip_cache_check: bool = False, check_pack_wantedness: bool = False, version_settings_override: Optional[Dict[str, Any]] = None) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]]]:
+    """Scrape, in two passes for an episode of a show set to another episode order.
+
+    Releases of such a show can be named in its own numbering or in the aired
+    one. The aired S/E is searched first, as before, unless those numbers are
+    another episode in the show's own numbering and its own numbers aren't:
+    Dragon Ball Kai's aired S02E01 is also DVD S02E01 (Namek), so its DVD
+    S05E01 is searched first. The second pass runs only when the first finds
+    nothing. In either pass, when the numbers name another episode in the
+    other numbering, a release is kept only if its title names the episode or
+    it's numbered by absolute episode. Each kept result says which numbering
+    it matched in 'order_numbering', for the scraping queue's own S/E check.
+
+    Numbering neither list knows can still mislead: Kai's US Blu-rays split
+    the Buu saga into 23-episode seasons, so their S06E03 is DVD S06E02.
+    Aired-first keeps that to the episodes whose aired numbers collide.
+    """
+    args = dict(imdb_id=imdb_id, tmdb_id=tmdb_id, title=title, year=year, content_type=content_type,
+                version=version, season=season, episode=episode, multi=multi, genres=genres,
+                skip_cache_check=skip_cache_check, check_pack_wantedness=check_pack_wantedness,
+                version_settings_override=version_settings_override)
+    mapping = None
+    if (content_type or '').lower() == 'episode' and not multi and season is not None and episode is not None:
+        try:
+            from scraper.functions.episode_order_mapping import order_mapping
+            mapping = order_mapping(imdb_id)
+            aired = mapping.aired_of(season, episode) if mapping else None
+            if not aired or aired == (season, episode):
+                mapping = None
+        except Exception as e:
+            logging.debug(f"Episode order lookup failed for {title} S{season}E{episode}: {e}")
+            mapping = None
+    if mapping is None:
+        return _scrape_once(**args)
+
+    from scraper.functions.episode_order_mapping import numbering_pass
+    titles = mapping.episode_titles(season, episode)
+    all_filtered_out: List[Dict[str, Any]] = []
+    passes = ('aired', 'own')
+    if mapping.numbering_ambiguous('aired', season, episode) and not mapping.numbering_ambiguous('own', season, episode):
+        passes = ('own', 'aired')
+    for name in passes:
+        ambiguous = mapping.numbering_ambiguous(name, season, episode)
+        with numbering_pass(name):
+            results, filtered_out = _scrape_once(**args, order_numbering=name)
+        all_filtered_out.extend(filtered_out or [])
+        kept = []
+        for r in results or []:
+            if ambiguous and not _order_confirmed(r, titles):
+                r['filter_reason'] = (f"Numbered in the {name} numbering, where these numbers are also another "
+                                      f"episode, and the title doesn't name this one")
+                all_filtered_out.append(r)
+                continue
+            r['order_numbering'] = name
+            kept.append(r)
+        logging.info(f"Episode order: {title} S{season}E{episode}, {name} numbering pass: "
+                     f"{len(kept)} kept of {len(results or [])}"
+                     f"{' (numbers also name another episode: confirmed releases only)' if ambiguous else ''}")
+        if kept:
+            return kept, all_filtered_out
+    return [], all_filtered_out
+
 
 def scale_total_scores(results: List[Dict[str, Any]], score_key: str = 'score_breakdown.total_score', min_val: float = 0.01, max_val: float = 100.0):
     """

@@ -757,7 +757,11 @@ def _add_nzb_to_usenet(nzb_url, title, year, media_type, season, episode, versio
                 logging.warning(f'[NZB] Season pack queue tracking failed: {_spe}')
         else:
             if item_type == 'episode':
-                base_item.update({'season_number': season, 'episode_number': episode})
+                # The title looked up for the job name above. Without it the
+                # item had none, and its symlink was named "S05E24 - None -"
+                # (Dragon Ball Kai, 2026-12-02).
+                base_item.update({'season_number': season, 'episode_number': episode,
+                                  'episode_title': _ep_title or f'Episode {episode}'})
             item_id = add_media_item(base_item)
             if item_id:
                 _place_nzb_in_adding(item_id)

@@ -44,6 +44,18 @@ class FallbackEpisodeOrderTest(unittest.TestCase):
         got = self.run_fallback([_result('Dragon.Ball.Kai.S05E01.1080p.BluRay', 5, 1)], _Mapping())
         self.assertEqual(got, [])
 
+    def test_own_pass_release_matches_the_items_numbers(self):
+        # scrape()'s own-numbering pass: the US "S05E01" is this episode.
+        r = _result('Dragon.Ball.Z.Kai.S05E01.1080p.BluRay.x264-W4F', 5, 1)
+        r['order_numbering'] = 'own'
+        got = self.run_fallback([r], _Mapping())
+        self.assertEqual([x['original_title'] for x in got], ['Dragon.Ball.Z.Kai.S05E01.1080p.BluRay.x264-W4F'])
+
+    def test_own_pass_release_is_not_matched_by_aired_numbers(self):
+        r = _result('Dragon.Ball.Z.Kai.S02E01.1080p.BluRay.x264-TENEIGHTY', 2, 1)
+        r['order_numbering'] = 'own'
+        self.assertEqual(self.run_fallback([r], _Mapping()), [])
+
     def test_default_order_unchanged(self):
         got = self.run_fallback([_result('Show.S05E01.1080p', 5, 1)], None)
         self.assertEqual([r['original_title'] for r in got], ['Show.S05E01.1080p'])

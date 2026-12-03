@@ -2,6 +2,7 @@ import logging
 import re
 from typing import List, Dict, Any, Tuple, Optional
 from fuzzywuzzy import fuzz
+from scraper.functions.episode_order_mapping import current_numbering_pass as _current_numbering_pass
 from utilities.settings import get_setting
 from scraper.functions.similarity_checks import normalize_title, provider_title_search_key
 from scraper.functions.file_processing import parse_size, calculate_bitrate
@@ -1564,8 +1565,11 @@ def filter_results(
                         logging.info(f"Absolute episodes {explicit_abs[0]}-{explicit_abs[-1]} in '{original_title}' "
                                      f"hold season(s) {covered}")
                     elif (parsed_info.get('seasons') and season is not None
-                          and season_episode_info.get('season_pack') != 'Complete'):
+                          and season_episode_info.get('season_pack') != 'Complete'
+                          and _current_numbering_pass() != 'own'):
                         # Show set to another episode order: the name's seasons are aired ones
+                        # (not on scrape()'s own-numbering pass, where a US "S02" pack of
+                        # Dragon Ball Kai is its DVD season 2, not aired S02 = DVD S05-S07)
                         if _order_map is False:
                             from scraper.functions.episode_order_mapping import order_mapping
                             _order_map = order_mapping(imdb_id)

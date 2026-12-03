@@ -1644,7 +1644,9 @@ class ScrapingQueue:
                     target_season = scene_mapping.get('season')
                     target_episode = scene_mapping.get('episode')
                     # logging.debug(f"Using scene mapping S{target_season}E{target_episode} for result: {r.get('original_title')}")
-                elif first_order_aired: # Non-default episode order: releases use the aired numbers
+                elif first_order_aired and r.get('order_numbering') != 'own':
+                    # Non-default episode order: a release from scrape()'s aired pass
+                    # is named by the aired numbers, one from its own pass by the item's
                     target_season, target_episode = first_order_aired
                 else: # Fallback to original item numbers if no mapping attached
                     target_season = original_season
@@ -1906,7 +1908,8 @@ class ScrapingQueue:
                     target_season = scene_mapping.get('season')
                     target_episode = scene_mapping.get('episode')
                     logging.debug(f"{log_prefix} Using XEM S{target_season}E{target_episode}. PTT S{parsed_seasons}E{parsed_episodes}.")
-                elif order_aired: # Non-default episode order: releases use the aired numbers
+                elif order_aired and r.get('order_numbering') != 'own':
+                    # Non-default episode order: aired-pass releases use the aired numbers
                     target_season, target_episode = order_aired
                     logging.debug(f"{log_prefix} Using aired S{target_season}E{target_episode} (item S{season}E{episode}). PTT S{parsed_seasons}E{parsed_episodes}.")
                 else: # Fallback to original item numbers

@@ -1,18 +1,64 @@
 """TVDB aired numbering vs. a show's chosen episode order.
 
-Releases are named in TVDB's aired numbering. A show set to another order
-(DVD, absolute, a TMDB episode group; cli_battery/app/episode_order.py)
-numbers the same episodes differently: One Piece's DVD S15E01 is aired
-S13E41, and a release named "S15E01" is aired S15E01, a different episode.
-The scraper, filter and matcher translate through this mapping. Episodes are
-joined by TVDB/TMDB episode ID, then by a unique absolute number.
+A show set to another order (DVD, absolute, a TMDB episode group;
+cli_battery/app/episode_order.py) numbers the same episodes differently:
+One Piece's DVD S15E01 is aired S13E41. Releases can be named either way.
+One Piece's follow the aired numbering, while Dragon Ball Kai's English
+releases follow the DVD order (S05E01 = aired S02E01) and its US "S02E01" is
+a Namek episode, DVD S02E01. So the scraper searches the aired numbers first
+unless they collide that way, then the show's own (scraper.scrape), and a
+pass whose numbers mean another episode in the other numbering keeps only
+releases that confirm the episode (numbering_ambiguous, title_confirms). Episodes are joined by TVDB/TMDB
+episode ID, then by a unique absolute number.
 """
+import contextlib
+import contextvars
 import logging
+import re
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 Position = Tuple[int, int]
+
+# Which numbering the running scrape searches by: 'own' (the show's order),
+# 'aired', or None (a show on the default order, or the old single pass).
+_numbering_pass: contextvars.ContextVar = contextvars.ContextVar('episode_order_numbering_pass', default=None)
+
+
+def current_numbering_pass() -> Optional[str]:
+    return _numbering_pass.get()
+
+
+@contextlib.contextmanager
+def numbering_pass(name: Optional[str]):
+    token = _numbering_pass.set(name)
+    try:
+        yield
+    finally:
+        _numbering_pass.reset(token)
+
+
+def _title_words(text: str) -> List[str]:
+    return [w for w in re.split(r'[^a-z0-9]+', (text or '').lower()) if w]
+
+
+def title_confirms(release_title: str, episode_titles: Iterable[str]) -> bool:
+    """True when the release names one of the episode's titles: every word of
+    the title, in order, among the release's words. Titles of fewer than 3
+    words ("Episode 5", "Rebirth") are too common to confirm anything."""
+    words = _title_words(release_title)
+    for ep_title in episode_titles:
+        want = _title_words(ep_title)
+        if len(want) < 3 or want[:1] == ['episode']:
+            continue
+        i = 0
+        for w in words:
+            if w == want[i]:
+                i += 1
+                if i == len(want):
+                    return True
+    return False
 
 _ORDER_TTL = 60          # how long a show's chosen order is trusted before it is read again
 _MAPPING_TTL = 3600
@@ -57,6 +103,8 @@ class OrderMapping:
     def __init__(self, order_seasons: Optional[Dict[Any, Any]], aired_seasons: Optional[Dict[Any, Any]]):
         order_eps = _regular_episodes(order_seasons)
         aired_eps = _regular_episodes(aired_seasons)
+        self.order_eps = order_eps
+        self.aired_eps = aired_eps
         self.order_counts: Dict[int, int] = {}
         for s, _ in order_eps:
             self.order_counts[s] = self.order_counts.get(s, 0) + 1
@@ -93,6 +141,24 @@ class OrderMapping:
     def aired_of(self, season: int, episode: int) -> Optional[Position]:
         """Aired (season, episode) for the show's S/E; None if unknown."""
         return self.order_to_aired.get((season, episode))
+
+    def numbering_ambiguous(self, numbering: str, season: int, episode: int) -> bool:
+        """True when the show's S/E, named in this numbering ('own' or 'aired'),
+        is another episode in the other one. Kai's aired S02E01 (Buu saga) is
+        DVD S02E01 (Namek) too; its DVD S05E01 has no aired S05, so it's safe."""
+        own = (season, episode)
+        if numbering == 'own':
+            return own in self.aired_eps and self.aired_to_order.get(own) != own
+        aired = self.aired_of(season, episode)
+        return bool(aired) and aired != own and aired in self.order_eps
+
+    def episode_titles(self, season: int, episode: int) -> List[str]:
+        """The show's S/E episode title in both numberings' metadata."""
+        titles = [(self.order_eps.get((season, episode)) or {}).get('title')]
+        aired = self.aired_of(season, episode)
+        if aired:
+            titles.append((self.aired_eps.get(aired) or {}).get('title'))
+        return [t for t in titles if t]
 
     def aired_positions(self, seasons: Iterable[int], episodes: Iterable[int] = ()) -> Set[Position]:
         """Aired episodes a name covers: its seasons' listed episodes, or whole seasons."""
