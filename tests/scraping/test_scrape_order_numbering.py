@@ -45,7 +45,8 @@ def _kai():
 
 def _one_piece():
     # DVD S15E01 is aired S13E41, and aired has an S15E01 too (another episode).
-    dvd = {15: {'episodes': {1: _ep(941, title='Arriving at the Grand Line')}}}
+    dvd = {15: {'episodes': {1: _ep(941, title='Arriving at the Grand Line')}},
+           17: {'episodes': {5: _ep(1001, title='Something Else Entirely Here')}}}
     aired = {13: {'episodes': {41: _ep(941, title='Arriving at the Grand Line')}},
              15: {'episodes': {1: _ep(1001, title='Something Else Entirely Here')}}}
     return Catalogue(dvd, {AIRED: aired})
@@ -102,7 +103,7 @@ class ResolveTests(StoreCase):
         # The 11-20 case: US "S02E01" is Namek in DVD order, Buu in aired.
         numbering, why = self.resolve(_kai(), _r('Dragon.Ball.Z.Kai.S02E01.1080p.BluRay.x264-TENEIGHTY', 2, 1), 5, 1)
         self.assertIsNone(numbering)
-        self.assertIn("doesn't name it", why)
+        self.assertIn("doesn't name the episode", why)
         numbering, _ = self.resolve(_kai(), _r(f'Dragon Ball Kai S02E01 {BUU_1} 1080p', 2, 1), 5, 1)
         self.assertEqual(numbering, AIRED)
 
@@ -131,6 +132,11 @@ class ResolveTests(StoreCase):
         self.assertIn('another episode', why)
         numbering, _ = self.resolve(cat, _r('Dragon.Ball.Z.Kai.S02E01.1080p-TABULARiA', 2, 1), 2, 1)
         self.assertEqual(numbering, BD)
+
+    def test_episode_not_joined_to_the_show_has_no_say(self):
+        # Blu-ray S06E01 joins no own episode: the release is read by the others
+        numbering, why = self.resolve(_kai(), _r('Dragon.Ball.Z.Kai.S06E01.1080p-X', 6, 1), 6, 1)
+        self.assertEqual(numbering, OWN)
 
     def test_numbers_in_no_numbering_are_rejected(self):
         numbering, why = self.resolve(_kai(), _r('Dragon.Ball.Kai.S09E01.1080p', 9, 1), 5, 1)
@@ -174,6 +180,92 @@ class ResolveTests(StoreCase):
         self.assertEqual(again.groups('tt1409055')['tabularia']['seen'], 1)
 
 
+class FamilyAndFitTests(StoreCase):
+    def test_release_family_without_a_group(self):
+        self.assertEqual(eom.release_family('Dragon.Ball.Kai.S02E02.BDRip.Dual.Audio.1080p'),
+                         '~dragon ball kai|bdrip dual audio')
+        self.assertEqual(eom.release_family('Dragon.Ball.Kai.S02E36.BDRip.Dual.Audio.720p.mkv'),
+                         '~dragon ball kai|bdrip dual audio')
+        self.assertEqual(eom.release_family('Dragon.Ball.Z.Kai.S06E23.1080p-TABULARiA'), 'tabularia')
+
+    def test_exact_season_end_settles_between_uncommon_numberings(self):
+        bd2 = {6: {'episodes': {1: _ep(tmdb=8600), 2: _ep(tmdb=9601), 3: _ep(tmdb=9602),
+                                **{e: _ep(tmdb=8600 + e) for e in range(4, 31)}}}}
+        cat = _kai()
+        cat2 = Catalogue({k: {'episodes': {e: dict(ep) for (s, e), ep in cat.eps[OWN].items() if s == k}}
+                          for k in (2, 5, 6)},
+                         {AIRED: {s: {'episodes': {e: ep for (ss, e), ep in cat.eps[AIRED].items() if ss == s}}
+                                  for s in {p[0] for p in cat.eps[AIRED]}},
+                          BD: {s: {'episodes': {e: ep for (ss, e), ep in cat.eps[BD].items() if ss == s}}
+                               for s in {p[0] for p in cat.eps[BD]}},
+                          'tmdb_group:german': {6: {'episodes': {2: _ep(tmdb=9602), 3: _ep(tmdb=9601),
+                                                                 **{e: _ep(tmdb=8700 + e) for e in range(4, 31)}}}}},
+                         bridge={'9201': '201', '9501': '501', '9502': '502', '9601': '601', '9602': '602'})
+        r = _r('Dragon.Ball.Z.Kai.S06E03.1080p-TABULARiA', 6, 3)
+        self.assertIsNone(resolve_release(cat2, 'tt1', r, 6, 2, store=self.store)[0])  # BD vs German disagree
+        learn_from_releases(cat2, 'tt1', [_r(f'Dragon.Ball.Z.Kai.S06E23.{q}-TABULARiA', 6, 23) for q in ('720p', '1080p', '2160p')],
+                            store=self.store)
+        self.assertEqual(resolve_release(cat2, 'tt1', r, 6, 2, store=self.store)[0], BD)  # BD's S06 ends at 23
+
+    def test_fan_orders_are_not_release_numberings(self):
+        cat = _kai()
+        cat.fan_orders.add(BD)
+        self.assertIsNone(resolve_release(cat, 'tt1', _r('Dragon.Ball.Z.Kai.S06E03-X', 6, 3), 6, 2,
+                                          store=self.store)[0])
+
+
+class RealCaseTests(StoreCase):
+    """Cases from replaying the live library through the resolver (12-02)."""
+
+    def test_titles_match_as_release_names_write_them(self):
+        self.assertTrue(title_confirms('Pokemon.S01E36.Dittos.Mysterious.Mansion.DUBBED-SRS', ["Ditto's Mysterious Mansion"]))
+        self.assertTrue(title_confirms('Pokemon.S05E64.Hoenn.Alone.DUBBED-SRS', ['Hoenn Alone!']))
+        self.assertTrue(title_confirms('Pokémon.S18E44.Cloudy.Fate', ['Pokemon Cloudy Fate']))
+        self.assertFalse(title_confirms('Show.S01E01.The.End.1080p', ['The End']))
+
+    def test_title_wins_over_numbers(self):
+        # SRS numbers Pokémon in US TV order but names the episode
+        cat = Catalogue({1: {'episodes': {35: _ep(135, title='Pikachus Goodbye Forever'),
+                                         36: _ep(136, title='The Bridge Bike Gang')}}},
+                        {AIRED: {1: {'episodes': {35: _ep(135, title='Pikachus Goodbye Forever'),
+                                                  36: _ep(136, title='The Bridge Bike Gang')}}}})
+        r = _r('Pokemon.S01E35.The.Bridge.Bike.Gang.DUBBED.1080p.WEBRip-SRS', 1, 35)
+        numbering, _ = resolve_release(cat, 'tt1', r, 1, 36, store=self.store)
+        self.assertEqual(numbering, eom.TITLE)
+        # ...but not a title that is the episode its numbers name
+        r = _r('Pokemon.S01E35.Pikachus.Goodbye.Forever.SRS', 1, 35)
+        self.assertIsNone(resolve_release(cat, 'tt1', r, 1, 36, store=self.store)[0])
+
+    def test_wrong_season_release_with_its_title_is_rejected(self):
+        # Live S21E01 held XY's "Cloudy Fate, Bright Future!" (S18E44)
+        cat = Catalogue({18: {'episodes': {44: _ep(1844, title='Cloudy Fate, Bright Future!')}},
+                         21: {'episodes': {1: _ep(2101, title='A Dream Encounter!')}}},
+                        {AIRED: {21: {'episodes': {1: _ep(2101, title='A Dream Encounter!')}},
+                                 18: {'episodes': {44: _ep(2101, title='A Dream Encounter!')}}}})
+        r = _r('Pokémon.S18E44.Cloudy.Fate,.Bright.Future!.1080p', 18, 44)
+        self.assertIsNone(resolve_release(cat, 'tt1', r, 21, 1, store=self.store)[0])
+
+    def test_tmdb_id_contradicted_by_title_is_rejoined(self):
+        own = {1: {'episodes': {38: _ep(138, title='Electric Soldier Porygon'),
+                                66: _ep(166, title='Snow Way Out'),
+                                70: _ep(170, title='Make Room for Gloom')}}}
+        # TMDB's episode "Snow Way Out!" carries the TVDB ID of "Make Room for Gloom"
+        group = {1: {'episodes': {38: _ep(tmdb=938, title='Snow Way Out!')}}}
+        cat = Catalogue(own, {AIRED: own, 'tmdb_group:us': group}, bridge={'938': '170'})
+        self.assertEqual(cat.own_of('tmdb_group:us', 1, 38), (1, 66))
+        self.assertEqual(cat.join_fixes, {'tmdb_group:us': 1})
+
+    def test_differently_translated_title_keeps_its_id_join(self):
+        own = {2: {'episodes': {1: _ep(201, title='The Spaceship that Leaves for Namek')}}}
+        group = {2: {'episodes': {1: _ep(tmdb=9201, title='Departure for Namek')}}}
+        cat = Catalogue(own, {AIRED: own, BD: group}, bridge={'9201': '201'})
+        self.assertEqual(cat.own_of(BD, 2, 1), (2, 1))
+
+    def test_absolute_name_is_not_season_one(self):
+        info = {'seasons': [], 'episodes': [955], 'season_episode_info': {'seasons': [1], 'episodes': [955]}}
+        self.assertEqual(eom.release_positions(info), ([], [955]))
+
+
 class PackFileTests(StoreCase):
     def test_pack_numbering_from_its_files(self):
         files = [{'path': f'Dragon.Ball.Z.Kai.S06E{e:02d}-TABULARiA.mkv',
@@ -186,8 +278,14 @@ class PackFileTests(StoreCase):
 
 
 class ScrapeTests(StoreCase):
-    def run_scrape(self, cat, by_position, season=5, episode=1, multi=False):
+    def run_scrape(self, cat, by_position, season=5, episode=1, multi=False, probe=None):
         calls, passes_seen = [], []
+        self.probes = []
+
+        def fake_probe(cat_, imdb_id, tmdb_id, title, year, genres, season_number):
+            self.probes.append(season_number)
+            releases = (probe or {}).get(season_number, [])
+            return learn_from_releases(cat_, imdb_id, releases, store=self.store)
 
         def fake_once(**kw):
             pos = kw.get('search_position')
@@ -197,7 +295,8 @@ class ScrapeTests(StoreCase):
 
         with mock.patch.object(eom, 'order_mapping', return_value=cat), \
              mock.patch.object(eom, 'release_numbering_store', self.store), \
-             mock.patch.object(scraper_mod, '_scrape_once', side_effect=fake_once):
+             mock.patch.object(scraper_mod, '_scrape_once', side_effect=fake_once), \
+             mock.patch.object(scraper_mod, '_probe_release_numbering', side_effect=fake_probe):
             results, filtered_out = scraper_mod.scrape('tt1409055', '61709', 'Dragon Ball Kai', 2009, 'episode',
                                                        '1080p', season, episode, multi=multi)
         self.assertEqual([c[0] for c in calls], passes_seen)  # the pass is visible to filter_results
@@ -240,6 +339,27 @@ class ScrapeTests(StoreCase):
         high = dict(_r(f'Dragon Ball Kai S02E01 {BUU_1} 1080p', 2, 1), score_breakdown={'total_score': 90})
         results, _, _ = self.run_scrape(_kai(), {(2, 1): [high], (5, 1): [low]})
         self.assertEqual([r['score_breakdown']['total_score'] for r in results], [90, 10])
+
+    def test_unknown_group_turned_away_probes_its_season_once(self):
+        # TENEIGHTY's "S02E01" could be aired (Buu) or DVD (Namek). The season
+        # search shows its S02 ends at E26: DVD season 2, so it's Namek.
+        teneighty = [_r(f'Dragon.Ball.Z.Kai.S02E{e:02d}.1080p.BluRay.x264-TENEIGHTY', 2, e) for e in (1, 2)]
+        cat = _kai()
+        cat.eps[OWN].update({(2, e): {} for e in range(2, 27)})
+        cat.by_season[OWN][2] = list(range(1, 27))
+        probe = {2: [_r(f'Dragon.Ball.Z.Kai.S02E{e}.1080p.BluRay.x264-TENEIGHTY', 2, e) for e in (24, 25, 26)]}
+        results, filtered_out, _ = self.run_scrape(cat, {(2, 1): teneighty[:1]}, probe=probe)
+        self.assertEqual(self.probes, [2])
+        self.assertEqual(results, [])
+        self.assertIn("another episode in own", filtered_out[-1]['filter_reason'])
+        self.run_scrape(cat, {(2, 1): teneighty[:1]}, probe=probe)
+        self.assertEqual(self.probes, [])  # not again within the week
+
+    def test_probe_teaches_the_japanese_numbering(self):
+        jp = _r('Dragon.Ball.Kai.S02E01.BDRip.Dual.Audio.1080p', 2, 1)
+        probe = {2: [_r(f'Dragon.Ball.Kai.S02E{e}.BDRip.Dual.Audio.1080p', 2, e) for e in (2, 20, 21)]}
+        results, _, _ = self.run_scrape(_kai(), {(2, 1): [jp]}, probe=probe)
+        self.assertEqual([r['order_numbering'] for r in results], [AIRED])
 
     def test_default_order_is_one_untagged_pass(self):
         results, _, calls = self.run_scrape(None, {None: [_r('Show.S05E01.1080p', 5, 1)]})

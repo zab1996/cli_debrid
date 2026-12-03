@@ -1551,55 +1551,110 @@ def scrape(imdb_id: str, tmdb_id: str, title: str, year: int, content_type: str,
         return _scrape_once(**args)
 
     from scraper.functions.episode_order_mapping import (
-        COMMON, OWN, group_numberings, learn_from_releases, numbering_pass, release_numbering_store,
-        resolve_release)
+        COMMON, OWN, TITLE, group_numberings, learn_from_releases, needs_probe, numbering_pass,
+        release_numbering_store, release_positions, resolve_release)
     preferred: List[str] = []
     for entry in release_numbering_store.groups(imdb_id).values():
         allowed = group_numberings(cat, entry)
         if allowed and not allowed & set(COMMON):
-            preferred.extend(sorted(n for n in allowed if n not in preferred))
+            preferred.extend(sorted(n for n in allowed if n not in preferred and n not in cat.fan_orders))
     searches = cat.search_positions(season, episode, preferred)
     logging.info(f"Episode order: {title} S{season}E{episode} searched as "
                  + ', '.join(f"S{p[0]:02d}E{p[1]:02d} ({cat.label(n)})" for n, p in searches))
 
     passes = []
-    all_filtered_out: List[Dict[str, Any]] = []
+    search_filtered_out: List[Dict[str, Any]] = []
     for name, pos in searches:
         with numbering_pass(name):
             results, filtered_out = _scrape_once(**args, order_numbering=name, search_position=pos)
         passes.append((name, results or []))
-        all_filtered_out.extend(filtered_out or [])
+        search_filtered_out.extend(filtered_out or [])
     try:
-        learn_from_releases(cat, imdb_id, [r for _, rs in passes for r in rs] + all_filtered_out)
+        learn_from_releases(cat, imdb_id, [r for _, rs in passes for r in rs] + search_filtered_out)
     except Exception as e:
         logging.warning(f"Could not learn release numberings for {title}: {e}")
 
-    kept: List[Dict[str, Any]] = []
-    seen = set()
-    for name, results in passes:
-        n_kept = 0
-        for r in results:
-            key = ((r.get('info_hash') or r.get('hash') or '').lower()
-                   or r.get('magnet') or r.get('original_title') or r.get('title'))
-            if key in seen:
-                continue
-            numbering, why = resolve_release(cat, imdb_id, r, season, episode)
-            if numbering is None:
-                r['filter_reason'] = f"Episode order: {why}"
-                logging.info(f"Rejected '{r.get('original_title')}': {why}")
-                all_filtered_out.append(r)
-                continue
-            seen.add(key)
-            pos = (season, episode) if numbering == OWN else cat.position_in(numbering, season, episode)
-            r['order_numbering'] = numbering
-            r['order_position'] = list(pos) if pos else None
-            kept.append(r)
-            n_kept += 1
-        logging.info(f"Episode order: {title} S{season}E{episode}, {cat.label(name)} search: "
-                     f"{n_kept} kept of {len(results)}")
+    def read_all(log: bool):
+        kept, rejected, seen = [], [], set()
+        for name, results in passes:
+            n_kept = 0
+            for r in results:
+                key = ((r.get('info_hash') or r.get('hash') or '').lower()
+                       or r.get('magnet') or r.get('original_title') or r.get('title'))
+                if key in seen:
+                    continue
+                numbering, why = resolve_release(cat, imdb_id, r, season, episode)
+                if numbering is None:
+                    r['filter_reason'] = f"Episode order: {why}"
+                    rejected.append(r)
+                    continue
+                seen.add(key)
+                r.pop('filter_reason', None)
+                if numbering == TITLE:  # named by title: its own numbers are what the queue checks
+                    named_s, named_e = release_positions(r.get('parsed_info'))
+                    pos = (named_s[0], named_e[0]) if named_s and named_e else None
+                else:
+                    pos = (season, episode) if numbering == OWN else cat.position_in(numbering, season, episode)
+                r['order_numbering'] = numbering
+                r['order_position'] = list(pos) if pos else None
+                kept.append(r)
+                n_kept += 1
+            if log:
+                logging.info(f"Episode order: {title} S{season}E{episode}, {cat.label(name)} search: "
+                             f"{n_kept} kept of {len(results)}")
+        return kept, rejected
+
+    kept, rejected = read_all(log=False)
+    # Releases turned away while nothing is known about their group's numbering:
+    # search their season numbers once (a week) to learn how each group numbers it
+    unknown = [r for r in rejected if needs_probe(cat, imdb_id, r)]
+    if unknown:
+        probe_seasons: List[int] = []
+        for r in unknown:
+            for s_num in release_positions(r.get('parsed_info'))[0]:
+                if s_num not in probe_seasons:
+                    probe_seasons.append(s_num)
+        due = [s_num for s_num in probe_seasons if release_numbering_store.probe_due(imdb_id, s_num)][:3]
+        for s_num in due:
+            try:
+                learned = _probe_release_numbering(cat, imdb_id, tmdb_id, title, year, genres, s_num)
+                logging.info(f"Episode order: searched {title} season {s_num} to learn release numberings "
+                             f"({learned} releases)")
+            except Exception as e:
+                logging.warning(f"Episode order: season {s_num} search for {title} failed: {e}")
+            release_numbering_store.mark_probed(imdb_id, s_num)
+        release_numbering_store.save(force=True)
+        if due:
+            kept, rejected = read_all(log=False)
+    kept, rejected = read_all(log=True)
+    for r in rejected:
+        logging.info(f"Rejected '{r.get('original_title')}': {r['filter_reason']}")
     kept.sort(key=lambda r: (not r.get('seadex_best'),
                              -float((r.get('score_breakdown') or {}).get('total_score') or 0)))
-    return kept, all_filtered_out
+    return kept, search_filtered_out + rejected
+
+
+def _probe_release_numbering(cat, imdb_id: str, tmdb_id: str, title: str, year: int,
+                             genres: Optional[List[str]], season_number: int) -> int:
+    """Search a season number of a show set to another episode order, only to
+    learn how each release group numbers the show (episode_order_mapping)."""
+    from scraper.functions.common import detect_season_episode_info
+    from scraper.functions.episode_order_mapping import learn_from_releases
+    from scraper.functions.file_processing import batch_parse_torrent_info
+    is_anime = bool(genres and any('anime' in str(g).lower() for g in genres))
+    raw = ScraperManager(load_config()).scrape_all(
+        imdb_id=imdb_id, title=title, year=year, content_type='episode', season=season_number,
+        episode=None, multi=True, genres=genres, episode_formats=None, tmdb_id=tmdb_id,
+        is_translated_search=False, is_anime=is_anime)
+    titles = [r.get('title') or r.get('original_title') or '' for r in raw or []]
+    releases = []
+    for t, info in zip(titles, batch_parse_torrent_info(titles)):
+        if not t or not isinstance(info, dict) or 'parsing_error' in info or 'invalid_parse' in info:
+            continue
+        info = dict(info)
+        info['season_episode_info'] = detect_season_episode_info(info)
+        releases.append({'original_title': t, 'parsed_info': info})
+    return learn_from_releases(cat, imdb_id, releases)
 
 
 def scale_total_scores(results: List[Dict[str, Any]], score_key: str = 'score_breakdown.total_score', min_val: float = 0.01, max_val: float = 100.0):

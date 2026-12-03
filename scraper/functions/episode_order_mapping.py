@@ -34,6 +34,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 Position = Tuple[int, int]
@@ -41,9 +42,12 @@ Position = Tuple[int, int]
 OWN = 'own'
 AIRED = 'aired'
 XEM = 'xem'
+TITLE = 'title'  # no numbering puts the release on the episode; its title does
 # The numberings a release is read through when its group says nothing else
 COMMON = (OWN, AIRED, XEM)
 MAX_SEARCHES = 3
+MIN_SEEN_FOR_FIT = 3
+FAN_GROUP_TYPES = (5, 6)  # TMDB episode group types: story arc, production
 
 # Which numbering the running scrape searches by (a numbering name), or None
 # (a show on the default order, or a season-pack scrape: aired names).
@@ -64,17 +68,36 @@ def numbering_pass(name: Optional[str]):
 
 
 def _title_words(text: str) -> List[str]:
-    return [w for w in re.split(r'[^a-z0-9]+', (text or '').lower()) if w]
+    """Lower-cased words, accents dropped ("Pokémon" = "pokemon") and
+    apostrophes joined ("Ditto's" = "dittos"), as release names write them."""
+    text = unicodedata.normalize('NFKD', text or '')
+    text = ''.join(c for c in text if not unicodedata.combining(c))
+    text = re.sub(r"['\u2019`]", '', text.lower())
+    return [w for w in re.split(r'[^a-z0-9]+', text) if w]
+
+
+def titles_match(a: Optional[str], b: Optional[str]) -> bool:
+    """Two episode titles of the same episode, as differently written lists
+    have them ("Snow Way Out" / "Snow Way Out!", "Wake Up Snorlax!" / "Wake
+    Up, Snorlax!"): equal words, or one's words starting the other's."""
+    wa, wb = _title_words(a), _title_words(b)
+    if not wa or not wb:
+        return False
+    short, long_ = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
+    return long_[:len(short)] == short and len(short) >= max(1, len(long_) // 2)
 
 
 def title_confirms(release_title: str, episode_titles: Iterable[str]) -> bool:
     """True when the release names one of the episode's titles: every word of
-    the title, in order, among the release's words. Titles of fewer than 3
-    words ("Episode 5", "Rebirth") are too common to confirm anything."""
+    the title, in order, among the release's words. One-word titles and short
+    two-word ones ("Rebirth", "The End", "Episode 5") are too common to
+    confirm anything; "Why Wynaut" or "Hoenn Alone" are not."""
     words = _title_words(release_title)
     for ep_title in episode_titles:
         want = _title_words(ep_title)
-        if len(want) < 3 or want[:1] == ['episode']:
+        if len(want) < 2 or want[:1] in (['episode'], ['part'], ['chapter']):
+            continue
+        if len(want) == 2 and len(''.join(want)) < 10:
             continue
         i = 0
         for w in words:
@@ -124,7 +147,8 @@ class Catalogue:
 
     def __init__(self, own_seasons: Optional[Dict[Any, Any]], numberings: Dict[str, Optional[Dict[Any, Any]]],
                  bridge: Optional[Dict[str, str]] = None, own_is_tvdb: bool = True,
-                 labels: Optional[Dict[str, str]] = None):
+                 labels: Optional[Dict[str, str]] = None, fan_orders: Iterable[str] = ()):
+        self.fan_orders: Set[str] = set(fan_orders)
         self.bridge = {str(k): str(v) for k, v in (bridge or {}).items() if k and v}
         reverse = {v: k for k, v in self.bridge.items()}
         self.labels = dict(labels or {})
@@ -154,19 +178,41 @@ class Catalogue:
             if n:
                 by_abs.setdefault(n, []).append(pos)
 
+        by_title: Dict[str, List[Position]] = {}
+        for pos, ep in self.eps[OWN].items():
+            key = ' '.join(_title_words(ep.get('title')))
+            if key:
+                by_title.setdefault(key, []).append(pos)
+        self.join_fixes: Dict[str, int] = {}
+
         for name, seasons in numberings.items():
             if name == OWN or not seasons:
                 continue
             eps = _regular_episodes(seasons)
             mapped: Dict[Position, Position] = {}
+            bridged = not _is_tvdb_numbering(name) or not own_is_tvdb
+            fixes = 0
             for pos, ep in eps.items():
                 target = next((by_key[k] for k in sorted(keys(ep)) if k in by_key), None)
                 if target is None and _is_tvdb_numbering(name):
                     n = _absolute(ep)
                     if n and len(by_abs.get(n, [])) == 1:
                         target = by_abs[n][0]
+                if bridged and ep.get('title'):
+                    # TMDB's TVDB IDs are sometimes another episode's (Pokémon's "Original
+                    # US Home Media Order" S01E38, "Snow Way Out!", carries the ID of
+                    # "Make Room for Gloom"). Titles are often translated differently, so
+                    # only a title that is exactly another episode's moves the join.
+                    own_title = (self.eps[OWN].get(target) or {}).get('title') if target else None
+                    if target is None or (own_title and not titles_match(own_title, ep['title'])):
+                        same = by_title.get(' '.join(_title_words(ep['title'])), [])
+                        if len(same) == 1 and same[0] != target:
+                            target = same[0]
+                            fixes += 1
                 if target is not None:
                     mapped[pos] = target
+            if fixes:
+                self.join_fixes[name] = fixes
             self.eps[name] = eps
             self.to_own[name] = mapped
 
@@ -233,6 +279,8 @@ class Catalogue:
         """The own S/E's title in every numbering's metadata."""
         titles: List[str] = []
         for name in self.eps:
+            if name != OWN and not _is_tvdb_numbering(name):
+                continue
             pos = (season, episode) if name == OWN else self.position_in(name, season, episode)
             title = (self.eps[name].get(pos) or {}).get('title') if pos else None
             if title and title not in titles:
@@ -279,6 +327,8 @@ class Catalogue:
 
 _GROUP_TAIL_RE = re.compile(r'-([A-Za-z0-9][A-Za-z0-9_]{1,24})(?:\.[A-Za-z0-9]{2,4})?\s*$')
 _GROUP_HEAD_RE = re.compile(r'^\s*\[([^\]]{2,40})\]')
+_SE_TOKEN_RE = re.compile(r'(?i)(?:^|[^a-z0-9])s\d{1,4}(?:e\d{1,4})?(?:[^a-z0-9]|$)')
+_NOISE_TOKENS = re.compile(r'^(?:\d{3,4}p|mkv|mp4|avi|ts|nzb|torrent|x26[45]|h26[45]|hevc|avc|10bit|8bit)$')
 
 
 def release_group(title: str, parsed_info: Optional[Dict[str, Any]] = None) -> Optional[str]:
@@ -291,19 +341,43 @@ def release_group(title: str, parsed_info: Optional[Dict[str, Any]] = None) -> O
     return group or None
 
 
+def release_family(title: str, parsed_info: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Which releases number alike: the release group, or for a release
+    without one, how it is written: "Dragon.Ball.Kai.S02E02.BDRip.Dual.Audio.1080p"
+    is "~dragon ball kai|bdrip dual audio" (the US releases say "Z Kai")."""
+    group = release_group(title, parsed_info)
+    if group:
+        return group
+    m = _SE_TOKEN_RE.search(title or '')
+    if not m:
+        return None
+    before = ' '.join(_title_words(title[:m.start()]))
+    after = ' '.join(w for w in _title_words(title[m.end():]) if not _NOISE_TOKENS.match(w))
+    return f"~{before}|{after}" if before else None
+
+
 def release_positions(parsed_info: Optional[Dict[str, Any]]) -> Tuple[List[int], List[int]]:
     """(seasons, episodes) a parsed release names."""
     info = parsed_info or {}
     se = info.get('season_episode_info') or {}
+    if 'seasons' in info and not info.get('seasons') and info.get('episodes'):
+        # "[Anime Time] Pokemon - 955": named by absolute number (the season
+        # detection's default season 1 isn't the release's)
+        return [], [e for e in info['episodes'] if isinstance(e, int) and e > 0]
     seasons = se.get('seasons') or info.get('seasons') or []
     episodes = se.get('episodes') or info.get('episodes') or []
     return ([s for s in seasons if isinstance(s, int) and s > 0],
             [e for e in episodes if isinstance(e, int) and e > 0])
 
 
+PROBE_TTL = 7 * 86400
+
+
 class ReleaseNumberingStore:
-    """Per (show, release group): how many releases were seen, and how many
-    of them each numbering lacks. Kept in db_content/release_numbering.json."""
+    """Per (show, release group): releases seen, how many each numbering
+    lacks, and the highest episode seen per season; plus which season numbers
+    were searched to learn them, and the TMDB->TVDB episode bridge.
+    Kept in db_content/release_numbering.json."""
 
     def __init__(self, path: Optional[str] = None):
         self._path = path
@@ -333,14 +407,29 @@ class ReleaseNumberingStore:
         with self._lock:
             return dict(self._load().get(imdb_id, {}).get('groups', {}))
 
-    def observe(self, imdb_id: str, group: str, missing_from: Iterable[str]) -> None:
+    def observe(self, imdb_id: str, group: str, missing_from: Iterable[str],
+                season: Optional[int] = None, max_episode: Optional[int] = None) -> None:
         with self._lock:
             show = self._load().setdefault(imdb_id, {})
             entry = show.setdefault('groups', {}).setdefault(group, {'seen': 0, 'missing': {}})
             entry['seen'] += 1
             for name in missing_from:
                 entry['missing'][name] = entry['missing'].get(name, 0) + 1
+            if season and max_episode:
+                maxes = entry.setdefault('max_episode', {})
+                key = str(season)
+                maxes[key] = max(maxes.get(key, 0), max_episode)
             entry['updated'] = int(time.time())
+            self._dirty = True
+
+    def probe_due(self, imdb_id: str, season: int) -> bool:
+        with self._lock:
+            at = self._load().get(imdb_id, {}).get('probed', {}).get(str(season))
+        return not at or time.time() - at > PROBE_TTL
+
+    def mark_probed(self, imdb_id: str, season: int) -> None:
+        with self._lock:
+            self._load().setdefault(imdb_id, {}).setdefault('probed', {})[str(season)] = int(time.time())
             self._dirty = True
 
     def bridge(self, imdb_id: str) -> Dict[str, str]:
@@ -387,10 +476,26 @@ def group_numberings(cat: Catalogue, entry: Optional[Dict[str, Any]]) -> Optiona
     return {name for name in cat.names if name not in ruled_out}
 
 
+def exact_fits(cat: Catalogue, entry: Optional[Dict[str, Any]], name: str) -> int:
+    """Seasons whose highest episode the group was seen with is exactly the
+    numbering's last episode of that season: TABULARiA's S06 ends at E23,
+    which is the US Blu-ray's season 6, not the DVD's (18) or a fan order's."""
+    maxes = (entry or {}).get('max_episode') or {}
+    if (entry or {}).get('seen', 0) < MIN_SEEN_FOR_FIT:
+        return 0  # one or two releases don't show where a season ends
+    fits = 0
+    for season, top in maxes.items():
+        episodes = cat.by_season.get(name, {}).get(int(season))
+        if top > 1 and episodes and episodes[-1] == top:
+            fits += 1
+    return fits
+
+
 def learn_from_releases(cat: Catalogue, imdb_id: str, results: Iterable[Dict[str, Any]],
                         store: Optional[ReleaseNumberingStore] = None) -> int:
     """Record, for each release naming explicit episodes, which numberings
-    lack them. Releases no numbering has (misparses) teach nothing."""
+    lack them and its highest episode. Releases no numbering has (misparses)
+    teach nothing."""
     store = store or release_numbering_store
     seen_titles: Set[str] = set()
     count = 0
@@ -405,14 +510,14 @@ def learn_from_releases(cat: Catalogue, imdb_id: str, results: Iterable[Dict[str
         seasons, episodes = release_positions(info)
         if len(seasons) != 1 or not episodes:
             continue
-        group = release_group(title, info)
-        if not group:
+        family = release_family(title, info)
+        if not family:
             continue
         s = seasons[0]
         missing = [name for name in cat.names if not all(cat.exists(name, s, e) for e in episodes)]
         if len(missing) == len(cat.names):
             continue
-        store.observe(imdb_id, group, missing)
+        store.observe(imdb_id, family, missing, s, max(episodes))
         count += 1
     if count:
         store.save()
@@ -421,12 +526,28 @@ def learn_from_releases(cat: Catalogue, imdb_id: str, results: Iterable[Dict[str
 
 def candidate_numberings(cat: Catalogue, allowed: Optional[Set[str]], fits) -> List[str]:
     """The numberings to read a release through: those its group may use that
-    have its numbers, common ones first; the rest only if no common one fits."""
+    have its numbers, common ones first; the rest (not fan orders) only if no
+    common one fits."""
     pool = [n for n in cat.names if (allowed is None or n in allowed) and fits(n)]
     common = [n for n in COMMON if n in pool]
     if common:
         return common
-    return pool
+    return [n for n in pool if n not in cat.fan_orders]
+
+
+def _settle(cat: Catalogue, entry: Optional[Dict[str, Any]], names: List[str], verdict) -> Optional[str]:
+    """When the numberings disagree: the one fitting the group's seasons
+    exactly, if exactly one fits best."""
+    if not entry:
+        return None
+    scores = {n: exact_fits(cat, entry, n) for n in names}
+    best = max(scores.values())
+    if best < 1:
+        return None
+    top = [n for n in names if scores[n] == best]
+    if len({bool(verdict(n)) for n in top}) == 1:
+        return top[0]
+    return None
 
 
 def resolve_release(cat: Catalogue, imdb_id: Optional[str], result: Dict[str, Any], season: int, episode: int,
@@ -434,9 +555,9 @@ def resolve_release(cat: Catalogue, imdb_id: Optional[str], result: Dict[str, An
     """Which numbering names this release as the own S/E (season, episode).
 
     Returns (numbering, why). numbering is None when the release is another
-    episode, or could be this one or another and doesn't name this one's
-    title. Releases named only by absolute number pass as 'own' (absolute
-    numbers are the show's own).
+    episode, or could be this one or another and neither its group's
+    seasons nor its title settle it. Releases named only by absolute number
+    pass as 'own' (absolute numbers are the show's own).
     """
     store = store or release_numbering_store
     info = result.get('parsed_info') or {}
@@ -447,48 +568,86 @@ def resolve_release(cat: Catalogue, imdb_id: Optional[str], result: Dict[str, An
         return OWN, 'named by absolute number'
     target = (season, episode)
     title = result.get('original_title') or result.get('title') or ''
-    group = release_group(title, info)
-    allowed = group_numberings(cat, store.groups(imdb_id).get(group)) if (imdb_id and group) else None
+    family = release_family(title, info)
+    entry = store.groups(imdb_id).get(family) if (imdb_id and family) else None
+    allowed = group_numberings(cat, entry)
+    who = f"'{family}'" if family else 'its group'
 
     def covers(name: str) -> Optional[bool]:
         """Whether the release holds the target in this numbering; None when it doesn't fit it."""
         if episodes:
-            if len(seasons) != 1 or not all(cat.exists(name, seasons[0], e) for e in episodes):
+            if len(seasons) != 1:
                 return None
-            return any(cat.own_of(name, seasons[0], e) == target for e in episodes)
+            owns = [cat.own_of(name, seasons[0], e) for e in episodes]
+            if any(o is None for o in owns):
+                return None  # numbers it lacks, or episodes not joined to the show's: no say
+            return target in owns
         if not any(s in cat.by_season.get(name, {}) for s in seasons):
             return None
         pos = cat.position_in(name, season, episode) if name != OWN else target
         return bool(pos and pos[0] in seasons)
 
+    # A release that names this episode's title is this episode, whatever
+    # numbering it uses (SRS: "Pokemon.S01E35.The.Bridge.Bike.Gang" is DVD S01E36),
+    # unless its numbers point at another episode it names too.
+    target_titles = cat.episode_titles(season, episode)
+    if title_confirms(title, target_titles):
+        fitting = [n for n in cat.names if n not in cat.fan_orders and covers(n) is not None]
+        others: Set[Position] = set()
+        for n in fitting:
+            for e in (episodes or []):
+                own = cat.own_of(n, seasons[0], e) if len(seasons) == 1 else None
+                if own and own != target:
+                    others.add(own)
+        if not any(title_confirms(title, [t for t in cat.episode_titles(*o) if t not in target_titles])
+                   for o in others):
+            via = next((n for n in fitting if covers(n)), None)
+            return via or TITLE, 'the title names the episode'
+
     names = candidate_numberings(cat, allowed, lambda n: covers(n) is not None)
     if not names:
         return None, ("its numbers are in none of the show's numberings"
-                      + (f" its group '{group}' uses" if allowed is not None else ''))
+                      + (f" {who} uses" if allowed is not None else ''))
     verdicts = {n: covers(n) for n in names}
     yes = [n for n in names if verdicts[n]]
-    if not yes:
-        return None, f"another episode in {', '.join(cat.label(n) for n in names)}"
     if len(yes) == len(names):
         return yes[0], f"this episode in {', '.join(cat.label(n) for n in names)}"
-    if title_confirms(title, cat.episode_titles(season, episode)):
-        return yes[0], 'the title names the episode'
+    settled = _settle(cat, entry, names, verdicts.get) if len(names) > 1 else None
+    if settled:
+        if verdicts[settled]:
+            return settled, f"this episode in {cat.label(settled)}, whose seasons {who}'s releases fit"
+        return None, f"another episode in {cat.label(settled)}, whose seasons {who}'s releases fit"
+    if not yes:
+        return None, f"another episode in {', '.join(cat.label(n) for n in names)}"
     no = [n for n in names if n not in yes]
     return None, (f"this episode in {', '.join(cat.label(n) for n in yes)} but another in "
-                  f"{', '.join(cat.label(n) for n in no)}"
-                  + (f", and group '{group}' hasn't shown which it uses" if group else '')
-                  + ", and the title doesn't name it")
+                  f"{', '.join(cat.label(n) for n in no)}; {who} hasn't shown which it uses"
+                  ", and the title doesn't name the episode")
+
+
+def needs_probe(cat: Catalogue, imdb_id: Optional[str], result: Dict[str, Any],
+                store: Optional[ReleaseNumberingStore] = None) -> bool:
+    """True when nothing is known yet about the numbering of this release's group."""
+    store = store or release_numbering_store
+    info = result.get('parsed_info') or {}
+    seasons, _ = release_positions(info)
+    if not seasons or not imdb_id:
+        return False
+    title = result.get('original_title') or result.get('title') or ''
+    family = release_family(title, info)
+    entry = store.groups(imdb_id).get(family) if family else None
+    return group_numberings(cat, entry) is None and not (entry or {}).get('max_episode', {}).get(str(seasons[0]), 0) > 1
 
 
 def release_numbering_for_files(cat: Catalogue, imdb_id: Optional[str], parsed_files: Iterable[Dict[str, Any]],
                                 torrent_title: Optional[str] = None,
                                 store: Optional[ReleaseNumberingStore] = None) -> Optional[str]:
-    """The numbering a pack's files use: the common numbering (own, aired,
-    XEM) or else any, that has every file's S/E and its group may use. When
-    the files fit several, the first common one; None when none fits."""
+    """The numbering a pack's files use: of the numberings that have every
+    file's S/E and its group may use, the common one (own, aired, XEM), else
+    the one fitting the pack's own seasons exactly; None when none fits."""
     store = store or release_numbering_store
     positions: Set[Position] = set()
-    groups: Dict[str, int] = {}
+    families: Dict[str, int] = {}
     for pf in parsed_files or []:
         info = pf.get('parsed_info') or {}
         if info.get('is_anime_special_content') or info.get('explicit_absolute'):
@@ -496,14 +655,27 @@ def release_numbering_for_files(cat: Catalogue, imdb_id: Optional[str], parsed_f
         seasons, episodes = release_positions(info)
         if len(seasons) == 1 and episodes:
             positions.update((seasons[0], e) for e in episodes)
-        g = release_group(os.path.basename(pf.get('path') or ''), info)
-        if g:
-            groups[g] = groups.get(g, 0) + 1
+        f = release_family(os.path.basename(pf.get('path') or ''), info)
+        if f:
+            families[f] = families.get(f, 0) + 1
     if not positions:
         return None
-    group = max(groups, key=groups.get) if groups else release_group(torrent_title or '')
-    allowed = group_numberings(cat, store.groups(imdb_id).get(group)) if (imdb_id and group) else None
+    family = max(families, key=families.get) if families else release_family(torrent_title or '')
+    entry = dict(store.groups(imdb_id).get(family) or {}) if (imdb_id and family) else {}
+    maxes = dict(entry.get('max_episode') or {})
+    for s, e in positions:  # the pack itself shows where its seasons end
+        maxes[str(s)] = max(maxes.get(str(s), 0), e)
+    entry['max_episode'] = maxes
+    entry['seen'] = max(entry.get('seen', 0), len(positions))
+    allowed = group_numberings(cat, entry)
     names = candidate_numberings(cat, allowed, lambda n: all(cat.exists(n, s, e) for s, e in positions))
+    if len(names) > 1 and not set(names) & set(COMMON):
+        def placement(n):
+            return tuple(sorted(cat.own_of(n, s, e) or (0, 0) for s, e in positions))
+        scores = {n: exact_fits(cat, entry, n) for n in names}
+        best = max(scores.values())
+        top = [n for n in names if scores[n] == best] if best >= 1 else names
+        return top[0] if len({placement(n) for n in top}) == 1 else None
     return names[0] if names else None
 
 
@@ -515,7 +687,7 @@ _FAILED_TTL = 300
 _cache: Dict[str, Tuple[float, Optional[str], float, Optional[Catalogue]]] = {}
 _cache_lock = threading.Lock()
 _build_locks: Dict[str, threading.Lock] = {}
-MAX_BRIDGE_LOOKUPS = 400
+MAX_BRIDGE_LOOKUPS = 2500  # One Piece: ~1,200 episodes; once per show, then stored
 
 
 def _xem_seasons(xem_mapping: Any, aired_seasons: Dict[Any, Any]) -> Optional[Dict[int, Dict[str, Any]]]:
@@ -546,6 +718,9 @@ def _show_ids(imdb_id: str) -> Tuple[Optional[str], Any]:
     try:
         from cli_battery.app.direct_api import DirectAPI
         metadata, _ = DirectAPI.get_show_metadata(imdb_id)
+        if metadata and 'xem_mapping' not in metadata:
+            # A stale show is refreshed without XEM; the next read fetches it
+            metadata, _ = DirectAPI.get_show_metadata(imdb_id)
     except Exception as e:
         logging.debug(f"Show metadata for {imdb_id} unavailable: {e}")
         return None, None
@@ -621,6 +796,7 @@ def build_catalogue(imdb_id: str, order: str, store: Optional[ReleaseNumberingSt
         except Exception as e:
             logging.warning(f"Could not fetch TVDB orders for {imdb_id}: {e}")
     tmdb_groups: Dict[str, Dict[Any, Any]] = {}
+    fan_orders: Set[str] = set()
     if order.startswith('tmdb_group:'):
         tmdb_groups[OWN] = own
     if tmdb_show_id:
@@ -635,11 +811,16 @@ def build_catalogue(imdb_id: str, order: str, store: Optional[ReleaseNumberingSt
                     numberings[name] = seasons
                     tmdb_groups[name] = seasons
                     labels[name] = f"TMDB '{group.get('name')}'"
+                    # Story arcs and production orders are how fans sort a show, not how
+                    # releases are numbered; TMDB's absolute lists repeat TVDB's
+                    if group.get('type') in FAN_GROUP_TYPES or (
+                            group.get('type') == 2 and 'tvdb:absolute' in numberings):
+                        fan_orders.add(name)
         except Exception as e:
             logging.warning(f"Could not fetch TMDB episode groups for {imdb_id}: {e}")
     bridge = _tmdb_bridge(imdb_id, tmdb_show_id, tmdb_groups, store)
     cat = Catalogue(own, numberings, bridge=bridge, own_is_tvdb=not order.startswith('tmdb_group:'),
-                    labels=labels)
+                    labels=labels, fan_orders=fan_orders)
     joined = {n: len(cat.to_own.get(n, {})) for n in cat.names if n != OWN}
     logging.info(f"Episode numberings for {imdb_id} (order {order}): "
                  + ', '.join(f"{cat.label(n)} {k}/{len(cat.eps.get(n, {}))}" for n, k in joined.items()))
