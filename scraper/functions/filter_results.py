@@ -1567,24 +1567,27 @@ def filter_results(
                     elif (parsed_info.get('seasons') and season is not None
                           and season_episode_info.get('season_pack') != 'Complete'
                           and _current_numbering_pass() != 'own'):
-                        # Show set to another episode order: the name's seasons are aired ones
-                        # (not on scrape()'s own-numbering pass, where a US "S02" pack of
+                        # Show set to another episode order: the name's seasons are in the
+                        # running search's numbering (aired when it's a season-pack scrape;
+                        # not on the own numbering's search, where a US "S02" pack of
                         # Dragon Ball Kai is its DVD season 2, not aired S02 = DVD S05-S07)
                         if _order_map is False:
                             from scraper.functions.episode_order_mapping import order_mapping
                             _order_map = order_mapping(imdb_id)
+                        _numbering = _current_numbering_pass() or 'aired'
                         named = [s for s in parsed_info.get('seasons') if isinstance(s, int)]
                         named_eps = [e for e in (parsed_info.get('episodes') or []) if isinstance(e, int)]
-                        # No aired episode by those numbers ("S13 Ep. 230-265"): left to the absolute checks below
-                        aired_positions = _order_map.aired_positions(named, named_eps) if _order_map else set()
+                        # No episode by those numbers ("S13 Ep. 230-265"): left to the absolute checks below
+                        aired_positions = (_order_map.positions_in(_numbering, named, named_eps)
+                                           if _order_map else set())
                         if aired_positions:
-                            held = _order_map.order_seasons_held(aired_positions)
+                            held = _order_map.own_seasons_held(_numbering, aired_positions)
                             if season not in held:
-                                result['filter_reason'] = (f"Aired season(s) {named} don't hold all of season {season} "
-                                                           f"in the show's episode order")
-                                logging.info(f"Rejected: aired season(s) {named} hold {held or 'no whole season'} of the "
-                                             f"show's order, not season {season}, for '{original_title}' "
-                                             f"(Size: {result['size']:.2f}GB)")
+                                result['filter_reason'] = (f"Season(s) {named} ({_numbering} numbering) don't hold all "
+                                                           f"of season {season} in the show's episode order")
+                                logging.info(f"Rejected: season(s) {named} ({_numbering} numbering) hold "
+                                             f"{held or 'no whole season'} of the show's order, not season {season}, "
+                                             f"for '{original_title}' (Size: {result['size']:.2f}GB)")
                                 continue
                             season_episode_info = dict(
                                 season_episode_info,

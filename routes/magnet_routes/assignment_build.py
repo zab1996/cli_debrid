@@ -296,10 +296,26 @@ def _build_assignment(video_files, tmdb_id, media_type, title, year, version, to
             show_absolute_numbers = absolute_numbers(metadata.get('seasons'))
     # Show in another episode order: "S15E01" files are aired S15E01, which may
     # be another episode than the show's S15E01 (Phase 1b places them by ID)
+    # The pack is numbered however its group numbers the show (aired, the
+    # US Blu-ray, ...): read it through the numbering every file's S/E fits
+    # (episode_order_mapping), when the requested order is the show's saved
+    # one; else through aired numbering, as before.
     aired_order_map = None
+    order_numbering = 'aired'
     if alt_seasons_data:
-        from scraper.functions.episode_order_mapping import OrderMapping
-        aired_order_map = OrderMapping(metadata.get('seasons'), alt_seasons_data)
+        from scraper.functions import episode_order_mapping as _eom
+        show_imdb = metadata.get('imdb_id')
+        if episode_order and episode_order == _saved_episode_order(show_imdb):
+            aired_order_map = _eom.order_mapping(show_imdb)
+            if aired_order_map is not None:
+                picked = _eom.release_numbering_for_files(
+                    aired_order_map, show_imdb,
+                    [{'parsed_info': f['parsed'], 'path': f['original'].get('path') or f['original'].get('filename') or ''}
+                     for f in parsed_video_files])
+                order_numbering = picked or 'aired'
+                logging.info(f"Manual assignment: reading the pack's numbers as {aired_order_map.label(order_numbering)}")
+        if aired_order_map is None:
+            aired_order_map = _eom.OrderMapping(metadata.get('seasons'), alt_seasons_data)
 
     # --- Phase 1: S/E Matching and Movie Matching ---
     logging.info("Phase 1: Attempting S/E and Movie matching...")
@@ -369,9 +385,12 @@ def _build_assignment(video_files, tmdb_id, media_type, title, year, version, to
                 if explicit_absolute_conflicts(item_absolute_numbers, file_info.get('explicit_absolute')):
                     continue
                 if aired_order_map is not None and not file_info.get('explicit_absolute'):
-                    aired = aired_order_map.aired_positions(file_info['parsed'].get('seasons') or [],
-                                                            file_info['parsed'].get('episodes') or [])
-                    if aired and aired_order_map.aired_of(item_season, item_episode) not in aired:
+                    aired = aired_order_map.positions_in(order_numbering,
+                                                         file_info['parsed'].get('seasons') or [],
+                                                         file_info['parsed'].get('episodes') or [])
+                    item_pos = ((item_season, item_episode) if order_numbering == 'own'
+                                else aired_order_map.position_in(order_numbering, item_season, item_episode))
+                    if aired and item_pos not in aired:
                         continue
                 parsed = file_info['parsed']
                 match = False

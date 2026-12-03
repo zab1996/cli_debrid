@@ -97,39 +97,45 @@ class MediaMatcher:
         return None, {id(pf) for pfs in by_abs.values() for pf in pfs}
 
     @staticmethod
-    def _aired_order_match(parsed_files: List[Dict[str, Any]], item: Dict[str, Any]):
-        """For a show set to another episode order, place files named in aired numbering.
+    def _aired_order_match(parsed_files: List[Dict[str, Any]], item: Dict[str, Any],
+                           torrent_title: Optional[str] = None):
+        """For a show set to another episode order, place files by the pack's numbering.
 
-        Releases use TVDB's aired S/E: One Piece DVD S15E01 is aired S13E41,
-        and a file named "S15E01" is aired S15E01, another episode. Returns
-        (the file for this item or None, ids of files whose aired S/E is
-        another episode). Files without a season, or with numbers aired
-        numbering doesn't have ("S01E422"), are left to the usual matching.
+        A pack is numbered however its release group numbers the show: One
+        Piece's aired S13E41 is its DVD S15E01, and Dragon Ball Kai's US
+        Blu-ray "S06E03" is its DVD S06E02. The numbering is the one that has
+        every file's S/E and the group may use (episode_order_mapping).
+        Returns (the file for this item or None, ids of files that are
+        another episode). Files without a season, or packs no numbering
+        fits, are left to the usual matching.
         """
-        from scraper.functions.episode_order_mapping import order_mapping
+        from scraper.functions.episode_order_mapping import OWN, order_mapping, release_numbering_for_files
         mapping = order_mapping(item.get('imdb_id'))
         if mapping is None:
             return None, set()
         season = item.get('season') or item.get('season_number')
         episode = item.get('episode') or item.get('episode_number')
-        aired = mapping.aired_of(season, episode)
-        if aired is None:
+        numbering = release_numbering_for_files(mapping, item.get('imdb_id'), parsed_files, torrent_title)
+        if numbering is None:
+            return None, set()
+        target = (season, episode) if numbering == OWN else mapping.position_in(numbering, season, episode)
+        if target is None:
             return None, set()
         hit, others = None, set()
         for pf in parsed_files:
             info = pf.get('parsed_info', {})
             if info.get('is_anime_special_content') or info.get('explicit_absolute'):
                 continue
-            positions = mapping.aired_positions(info.get('seasons') or [], info.get('episodes') or [])
+            positions = mapping.positions_in(numbering, info.get('seasons') or [], info.get('episodes') or [])
             if not positions or not info.get('episodes'):
                 continue
-            if aired in positions:
+            if target in positions:
                 hit = hit or pf
             else:
                 others.add(id(pf))
         if hit is not None:
             logging.info(f"Episode order match for item '{item.get('title')}' S{season}E{episode} "
-                         f"(aired S{aired[0]}E{aired[1]}) -> File: {hit['path']}")
+                         f"(S{target[0]}E{target[1]} in {mapping.label(numbering)}) -> File: {hit['path']}")
         return hit, others
 
     @staticmethod
@@ -1541,7 +1547,7 @@ class MediaMatcher:
                     related_matches.append((item, os.path.basename(abs_file['path'])))
                     processed_item_ids.add(item_id)
                     continue
-                order_file, other_order_files = self._aired_order_match(parsed_torrent_files, item)
+                order_file, other_order_files = self._aired_order_match(parsed_torrent_files, item, torrent_title)
                 if order_file is not None:
                     logging.info(f"Found related item ID {item_id} (State: {item.get('state', 'Unknown')}) matching file '{order_file['path']}' by aired numbering")
                     related_matches.append((item, os.path.basename(order_file['path'])))

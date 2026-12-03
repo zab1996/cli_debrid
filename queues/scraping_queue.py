@@ -1644,9 +1644,12 @@ class ScrapingQueue:
                     target_season = scene_mapping.get('season')
                     target_episode = scene_mapping.get('episode')
                     # logging.debug(f"Using scene mapping S{target_season}E{target_episode} for result: {r.get('original_title')}")
-                elif first_order_aired and r.get('order_numbering') != 'own':
-                    # Non-default episode order: a release from scrape()'s aired pass
-                    # is named by the aired numbers, one from its own pass by the item's
+                elif r.get('order_position'):
+                    # Non-default episode order: the episode's S/E in the numbering
+                    # scrape() read this release through
+                    target_season, target_episode = r['order_position']
+                elif first_order_aired and not r.get('order_numbering'):
+                    # Non-default episode order, untagged result: aired numbers
                     target_season, target_episode = first_order_aired
                 else: # Fallback to original item numbers if no mapping attached
                     target_season = original_season
@@ -1719,7 +1722,7 @@ class ScrapingQueue:
                             # Use XEM-mapped S/E if available, otherwise use original item S/E
                             base_season = target_season  # This is already XEM-mapped if scene_mapping exists
                             base_episode = target_episode  # This is already XEM-mapped if scene_mapping exists
-                            if first_order_aired and not scene_mapping:
+                            if (first_order_aired or r.get('order_numbering')) and not scene_mapping:
                                 # The absolute number is the show's own, not the aired one's
                                 base_season, base_episode = original_season, original_episode
 
@@ -1908,8 +1911,11 @@ class ScrapingQueue:
                     target_season = scene_mapping.get('season')
                     target_episode = scene_mapping.get('episode')
                     logging.debug(f"{log_prefix} Using XEM S{target_season}E{target_episode}. PTT S{parsed_seasons}E{parsed_episodes}.")
-                elif order_aired and r.get('order_numbering') != 'own':
-                    # Non-default episode order: aired-pass releases use the aired numbers
+                elif r.get('order_position'):
+                    # Non-default episode order: the S/E in the release's numbering
+                    target_season, target_episode = r['order_position']
+                elif order_aired and not r.get('order_numbering'):
+                    # Non-default episode order, untagged result: aired numbers
                     target_season, target_episode = order_aired
                     logging.debug(f"{log_prefix} Using aired S{target_season}E{target_episode} (item S{season}E{episode}). PTT S{parsed_seasons}E{parsed_episodes}.")
                 else: # Fallback to original item numbers
@@ -1984,7 +1990,7 @@ class ScrapingQueue:
                                 # Use XEM-mapped S/E if available, otherwise use original item S/E
                                 base_season = target_season  # This is already XEM-mapped if scene_mapping exists
                                 base_episode = target_episode  # This is already XEM-mapped if scene_mapping exists
-                                if order_aired and not scene_mapping:
+                                if (order_aired or r.get('order_numbering')) and not scene_mapping:
                                     # The absolute number is the show's own, not the aired one's
                                     base_season, base_episode = season, episode
 
